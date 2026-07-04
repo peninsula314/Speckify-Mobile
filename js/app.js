@@ -155,7 +155,9 @@ function matchLocal(spotifyId, rawTitle, artistArray) {
     return localVaultCache.find(row => {
         const dbTitle = normalizeText(row.title);
         const dbArtist = normalizeText(row.artist);
-        const matchesTitle = dbTitle.includes(cleanSpTitle) || cleanSpTitle.includes(dbTitle);
+        const matchesTitle = (dbTitle === cleanSpTitle) ||
+            (cleanSpTitle.length > 2 && dbTitle.includes(cleanSpTitle)) ||
+            (dbTitle.length > 2 && cleanSpTitle.includes(dbTitle));
         const matchesArtist = artistArray && artistArray.length > 0 ? artistArray.some(a => {
             let cleanSpArtist = normalizeText(a.name).replace(/^the\s+/, '').trim();
             let strippedDbArtist = dbArtist.replace(/^the\s+/, '').trim();
