@@ -155,9 +155,17 @@ function matchLocal(spotifyId, rawTitle, artistArray) {
     return localVaultCache.find(row => {
         const dbTitle = normalizeText(row.title);
         const dbArtist = normalizeText(row.artist);
+
+        // Title MUST match at least partially
+        // FIX: Using the space-padding trick ensures we only match WHOLE words.
+        // This prevents "Red" from falsely matching inside "Scared" or "Redemption".
+        const paddedDbTitle = ` ${dbTitle} `;
+        const paddedSpTitle = ` ${cleanSpTitle} `;
+
         const matchesTitle = (dbTitle === cleanSpTitle) ||
-            (cleanSpTitle.length > 2 && dbTitle.includes(cleanSpTitle)) ||
-            (dbTitle.length > 2 && cleanSpTitle.includes(dbTitle));
+            (cleanSpTitle.length > 1 && paddedDbTitle.includes(paddedSpTitle)) ||
+            (dbTitle.length > 1 && paddedSpTitle.includes(paddedDbTitle));
+
         const matchesArtist = artistArray && artistArray.length > 0 ? artistArray.some(a => {
             let cleanSpArtist = normalizeText(a.name).replace(/^the\s+/, '').trim();
             let strippedDbArtist = dbArtist.replace(/^the\s+/, '').trim();
