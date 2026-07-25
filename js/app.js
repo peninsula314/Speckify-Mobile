@@ -107,7 +107,7 @@ async function refreshSpotifyToken() {
 // 3. DATABASE SYNC & VAULT LOGIC
 // ==========================================
 const escapeHtml = (text) => {
-    return (text || "").toString().replace(/[&<"'>]/g, (m) => ({ '&': '&', '<': '<', '>': '>', '"': '"', "'": '&#39;' }[m]));
+    return (text || "").toString().replace(/[&<"'>]/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' }[m]));
 };
 
 async function loadFullVault() {
@@ -156,9 +156,6 @@ function matchLocal(spotifyId, rawTitle, artistArray) {
         const dbTitle = normalizeText(row.title);
         const dbArtist = normalizeText(row.artist);
 
-        // Title MUST match at least partially
-        // FIX: Using the space-padding trick ensures we only match WHOLE words.
-        // This prevents "Red" from falsely matching inside "Scared" or "Redemption".
         const paddedDbTitle = ` ${dbTitle} `;
         const paddedSpTitle = ` ${cleanSpTitle} `;
 
@@ -212,7 +209,7 @@ async function fetchCurrentSong() {
 
         const track = data.item;
         currentSpotifyTrackId = track.id;
-        currentTrackTitle = track.name; // Fix: Preserves the full title for the UI and Database
+        currentTrackTitle = track.name;
         currentTrackArtist = track.artists.map(a => a.name).join(', ');
 
         localProgressMs = data.progress_ms;
@@ -257,7 +254,6 @@ async function fetchCurrentSong() {
         const upNextPanel = document.getElementById('up-next-display');
         const upNextTitleDisplay = upNextPanel ? upNextPanel.querySelector('.next-song-title') : null;
         const upNextKeyDisplay = document.getElementById('next-guitar-key');
-
         const warningEl = document.getElementById('vault-warning');
 
         if (isTransition) {
@@ -328,27 +324,23 @@ async function fetchCurrentSong() {
             editBtn.onclick = () => openStandaloneEditModal(match.id);
 
             if (isExactMatch) {
-                // GREEN: ID, Title, and Artist are 100% perfectly synced.
                 syncBtn.className = "sync-status-btn sync-status-green";
                 syncBtn.style.backgroundColor = "";
                 syncBtn.innerText = "SYNCED";
                 syncBtn.onclick = null;
             } else if (match.spotify_id === track.id) {
-                // YELLOW: ID matches, but the text is dirty (e.g. "Chasing Light" vs "Chasing Light, pt 2")
                 syncBtn.className = "sync-status-btn sync-status-yellow";
                 syncBtn.style.backgroundColor = "";
                 syncBtn.innerText = "UPDATE TEXT";
                 syncBtn.title = `DB: ${match.title} | Spotify: ${currentTrackTitle}`;
                 syncBtn.onclick = () => openSyncModal(currentTrackTitle, currentTrackArtist);
             } else if (!match.spotify_id || match.spotify_id.trim() === "") {
-                // YELLOW: Text fuzzily matched, but ID is missing
                 syncBtn.className = "sync-status-btn sync-status-yellow";
                 syncBtn.style.backgroundColor = "";
                 syncBtn.innerText = "LINK ID";
                 syncBtn.title = `Fuzzy matched to: ${match.title}`;
                 syncBtn.onclick = () => openSyncModal(currentTrackTitle, currentTrackArtist);
             } else {
-                // ORANGE: ID exists but belongs to a DIFFERENT song (Same name, different album)
                 syncBtn.className = "sync-status-btn";
                 syncBtn.style.backgroundColor = "#d97706";
                 syncBtn.innerText = "ADD NEW VERSION";
@@ -445,7 +437,6 @@ function openStandaloneEditModal(vaultId, isManualNew = false) {
             document.getElementById('edit-notes').value = song.notes || "";
         }
     } else if (isManualNew) {
-        // Completely empty for a fresh standalone addition from Explorer
         document.getElementById('edit-title').value = "";
         document.getElementById('edit-artist').value = "";
         document.getElementById('edit-key').value = "";
@@ -478,9 +469,6 @@ async function saveEdits() {
     };
 
     if (isNew) {
-        // If it's a new song, only automatically map the Spotify ID if the 
-        // form details actually match the song that happens to be playing
-        // (This stops manual Explorer entries from grabbing the current active ID)
         if (songData.title === currentTrackTitle && songData.artist === currentTrackArtist && currentSpotifyTrackId) {
             songData.spotify_id = currentSpotifyTrackId;
         } else {
@@ -671,6 +659,10 @@ async function bootApp() {
 document.addEventListener('DOMContentLoaded', async () => {
     document.getElementById('spotify-login-btn').addEventListener('click', loginToSpotify);
 
+    // ---> NEW: INJECT WHEEL ICONS <---
+    injectWheelIcon('edit-key', 'standard');
+    injectWheelIcon('edit-spotify-camelot', 'camelot');
+
     const urlParams = new URLSearchParams(window.location.search);
     let code = urlParams.get('code');
 
@@ -710,4 +702,203 @@ function clearSearch() {
     searchInput.value = '';
     runLocalSearch();
     searchInput.focus();
+}
+
+// ==========================================
+// 10. INTERACTIVE KEY WHEEL SELECTOR
+// ==========================================
+
+const camelotWheelData = [
+    { num: 1, min: "1A", minKey: "Abm", minHex: "#6df2d9", maj: "1B", majKey: "B", majHex: "#49eccc" },
+    { num: 2, min: "2A", minKey: "Ebm", minHex: "#8df1ac", maj: "2B", majKey: "F#", majHex: "#5eec87" },
+    { num: 3, min: "3A", minKey: "Bbm", minHex: "#b7f492", maj: "3B", majKey: "Db", majHex: "#94f059" },
+    { num: 4, min: "4A", minKey: "Fm", minHex: "#e6d8a5", maj: "4B", majKey: "Ab", majHex: "#ddc876" },
+    { num: 5, min: "5A", minKey: "Cm", minHex: "#fabfa3", maj: "5B", majKey: "Eb", majHex: "#f9a081" },
+    { num: 6, min: "6A", minKey: "Gm", minHex: "#faadb8", maj: "6B", majKey: "Bb", majHex: "#f98792" },
+    { num: 7, min: "7A", minKey: "Dm", minHex: "#faadce", maj: "7B", majKey: "F", majHex: "#f880b2" },
+    { num: 8, min: "8A", minKey: "Am", minHex: "#ecade6", maj: "8B", majKey: "C", majHex: "#e784d7" },
+    { num: 9, min: "9A", minKey: "Em", minHex: "#dab6f9", maj: "9B", majKey: "G", majHex: "#c694fd" },
+    { num: 10, min: "10A", minKey: "Bm", minHex: "#bfcffe", maj: "10B", majKey: "D", majHex: "#a1b8fe" },
+    { num: 11, min: "11A", minKey: "F#m", minHex: "#92e4f9", maj: "11B", majKey: "A", majHex: "#67daf8" },
+    { num: 12, min: "12A", minKey: "C#m", minHex: "#6cf0f2", maj: "12B", majKey: "E", majHex: "#47eceb" }
+];
+
+let activeKeyInputId = null;
+let activeKeyMode = 'standard';
+
+function injectWheelIcon(inputId, mode) {
+    const inputEl = document.getElementById(inputId);
+    if (!inputEl || inputEl.parentElement.classList.contains('wheel-wrapper')) return;
+
+    const wrapper = document.createElement('div');
+    wrapper.className = 'wheel-wrapper';
+    wrapper.style.cssText = 'position: relative; display: inline-block; width: 100%;';
+
+    inputEl.parentNode.insertBefore(wrapper, inputEl);
+    wrapper.appendChild(inputEl);
+    inputEl.style.paddingRight = '35px';
+
+    const iconBtn = document.createElement('button');
+    iconBtn.type = "button";
+    iconBtn.innerHTML = `
+        <svg viewBox="0 0 24 24" width="22" height="22" fill="currentColor">
+            <circle cx="12" cy="12" r="10" stroke="currentColor" stroke-width="2" fill="none" stroke-dasharray="4 2"/>
+            <circle cx="12" cy="12" r="5" stroke="currentColor" stroke-width="2" fill="none"/>
+        </svg>`;
+    iconBtn.style.cssText = `
+        position: absolute; right: 5px; top: 50%; transform: translateY(-50%);
+        background: none; border: none; color: var(--accent, #1DB954); cursor: pointer;
+        padding: 5px; display: flex; align-items: center; justify-content: center;
+        -webkit-tap-highlight-color: transparent;
+    `;
+
+    iconBtn.onclick = (e) => {
+        e.preventDefault();
+        openKeyWheelModal(inputId, mode);
+    };
+
+    wrapper.appendChild(iconBtn);
+}
+
+function closeKeyWheelModal() {
+    const modal = document.getElementById('key-wheel-modal');
+    if (modal) modal.style.display = 'none';
+    document.body.style.overflow = ''; // Unlock background scrolling
+}
+
+function openKeyWheelModal(inputId, mode) {
+    activeKeyInputId = inputId;
+    activeKeyMode = mode;
+
+    let modal = document.getElementById('key-wheel-modal');
+    if (!modal) {
+        modal = document.createElement('div');
+        modal.id = 'key-wheel-modal';
+        modal.style.cssText = `
+            position: fixed; top: 0; left: 0; width: 100vw; height: 100vh;
+            background: rgba(0,0,0,0.85); z-index: 10000;
+            display: flex; flex-direction: column; align-items: center; justify-content: center;
+            touch-action: manipulation;
+        `;
+
+        const wheelContainer = document.createElement('div');
+        wheelContainer.id = 'key-wheel-container';
+
+        const closeBtn = document.createElement('button');
+        closeBtn.innerText = "Close";
+        closeBtn.style.cssText = `
+            margin-top: 25px; padding: 12px 30px; background: #333; color: white;
+            border: none; border-radius: 6px; cursor: pointer; font-size: 1em; font-weight: bold;
+            -webkit-tap-highlight-color: transparent;
+        `;
+        closeBtn.onclick = closeKeyWheelModal;
+
+        modal.appendChild(wheelContainer);
+        modal.appendChild(closeBtn);
+        document.body.appendChild(modal);
+
+        modal.addEventListener('click', (e) => {
+            if (e.target === modal) closeKeyWheelModal();
+        });
+    }
+
+    // Responsive scaling for small mobile screens
+    const wheelContainer = document.getElementById('key-wheel-container');
+    const scale = Math.min(1, (window.innerWidth * 0.88) / 400);
+    wheelContainer.style.cssText = `
+        position: relative; width: 400px; height: 400px;
+        background: #121212; border-radius: 50%; box-shadow: 0 10px 30px rgba(0,0,0,0.5);
+        transform: scale(${scale}); transform-origin: center center;
+    `;
+
+    document.body.style.overflow = 'hidden'; // Lock background scrolling on mobile
+    renderWheelWedges();
+    modal.style.display = 'flex';
+}
+
+function renderWheelWedges() {
+    const container = document.getElementById('key-wheel-container');
+    container.innerHTML = "";
+
+    const centerX = 200;
+    const centerY = 200;
+    const majorRadius = 140;
+    const minorRadius = 80;
+
+    const currentInputVal = (document.getElementById(activeKeyInputId)?.value || "").trim().toLowerCase();
+    const rotationOffset = activeKeyMode === 'standard' ? 120 : 0;
+
+    camelotWheelData.forEach(item => {
+        const angleDeg = (item.num * 30) - 90 + rotationOffset;
+        const angleRad = angleDeg * (Math.PI / 180);
+
+        const isTopWedge = activeKeyMode === 'camelot' ? item.num === 12 : item.num === 8;
+
+        // Major Outer Ring
+        const majX = centerX + majorRadius * Math.cos(angleRad) - 25;
+        const majY = centerY + majorRadius * Math.sin(angleRad) - 25;
+        const majLabel = activeKeyMode === 'camelot' ? item.maj : item.majKey;
+        const isMajSelected = currentInputVal === majLabel.toLowerCase();
+
+        container.appendChild(
+            createWedgeBtn(majX, majY, majLabel, item.majHex, isTopWedge, false, isMajSelected)
+        );
+
+        // Minor Inner Ring
+        const minX = centerX + minorRadius * Math.cos(angleRad) - 20;
+        const minY = centerY + minorRadius * Math.sin(angleRad) - 20;
+        const minLabel = activeKeyMode === 'camelot' ? item.min : item.minKey;
+        const isMinSelected = currentInputVal === minLabel.toLowerCase();
+
+        container.appendChild(
+            createWedgeBtn(minX, minY, minLabel, item.minHex, isTopWedge, true, isMinSelected)
+        );
+    });
+
+    // Center Display
+    const centerText = document.createElement('div');
+    centerText.innerText = activeKeyMode === 'camelot' ? "Spotify\nCamelot" : "Standard\nKeys";
+    centerText.style.cssText = `
+        position: absolute; top: 160px; left: 160px; width: 80px; height: 80px;
+        display: flex; align-items: center; justify-content: center;
+        text-align: center; color: #fff; font-size: 0.85em; font-weight: bold; pointer-events: none;
+    `;
+    container.appendChild(centerText);
+}
+
+function createWedgeBtn(x, y, label, color, isTop, isInner = false, isSelected = false) {
+    const btn = document.createElement('button');
+    const size = isInner ? 40 : 50;
+
+    btn.innerText = label;
+
+    const borderStyle = isSelected ? '3px solid #ffffff' : '2px solid #222';
+    const shadowStyle = isSelected
+        ? '0 0 15px rgba(255, 255, 255, 0.9), 0 4px 10px rgba(0,0,0,0.5)'
+        : '0 4px 6px rgba(0,0,0,0.3)';
+    const initialTransform = isSelected ? 'scale(1.18)' : 'scale(1)';
+    const zIndex = isSelected ? '10' : '1';
+
+    btn.style.cssText = `
+        position: absolute; left: ${x}px; top: ${y}px;
+        width: ${size}px; height: ${size}px;
+        border-radius: 50%; border: ${borderStyle};
+        background: ${color}; color: #000;
+        font-weight: bold; font-size: ${isInner ? '0.7em' : '0.9em'};
+        cursor: pointer; box-shadow: ${shadowStyle};
+        transform: ${initialTransform}; z-index: ${zIndex};
+        transition: transform 0.15s ease, box-shadow 0.15s ease;
+        -webkit-tap-highlight-color: transparent;
+    `;
+
+    btn.onclick = () => {
+        const input = document.getElementById(activeKeyInputId);
+        if (input) {
+            input.value = label;
+            input.dispatchEvent(new Event('input', { bubbles: true }));
+        }
+        closeKeyWheelModal();
+    };
+
+    return btn;
 }
