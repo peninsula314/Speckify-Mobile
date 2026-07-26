@@ -18,6 +18,7 @@ let currentSpotifyTrackId = null;
 let currentTrackTitle = "";
 let currentTrackArtist = "";
 let editingStandaloneId = null;
+let activeTransitionLock = null; // 🔥 PREVENTS UI JUMPING DURING API LAG
 
 // Smooth Timer State
 let totalDurationMs = 0;
@@ -251,18 +252,38 @@ async function fetchCurrentSong() {
         const remainingMs = totalDurationMs - localProgressMs;
         const isTransition = (totalDurationMs > 20000 && remainingMs <= 20000 && latestData.isPlaying);
 
+        // ==========================================
+        // 🔥 THE TRANSITION LOCK
+        // ==========================================
+        if (isTransition) {
+            if (!activeTransitionLock || activeTransitionLock.spotifyId !== currentSpotifyTrackId) {
+                activeTransitionLock = {
+                    spotifyId: currentSpotifyTrackId,
+                    nextTrackStr: nextTrackStr,
+                    nextArtistStr: nextArtistStr,
+                    nextMatch: nextMatch
+                };
+            }
+        } else {
+            activeTransitionLock = null;
+        }
+
+        const safeNextTrackStr = activeTransitionLock ? activeTransitionLock.nextTrackStr : nextTrackStr;
+        const safeNextArtistStr = activeTransitionLock ? activeTransitionLock.nextArtistStr : nextArtistStr;
+        const safeNextMatch = activeTransitionLock ? activeTransitionLock.nextMatch : nextMatch;
+
         const upNextPanel = document.getElementById('up-next-display');
         const upNextTitleDisplay = upNextPanel ? upNextPanel.querySelector('.next-song-title') : null;
         const upNextKeyDisplay = document.getElementById('next-guitar-key');
         const warningEl = document.getElementById('vault-warning');
 
         if (isTransition) {
-            upNextPanel.style.display = 'none';
-            document.getElementById('song-title').innerText = "UP NEXT: " + nextTrackStr;
-            document.getElementById('artist-name').innerText = nextArtistStr;
-            document.getElementById('guitar-key').innerText = nextMatch ? nextMatch.user_key || "--" : "--";
-            document.getElementById('chords-display').innerText = nextMatch ? nextMatch.chords || "--" : "--";
-            document.getElementById('notes-display').innerText = nextMatch ? nextMatch.notes || "--" : "--";
+            if (upNextPanel) upNextPanel.style.display = 'none';
+            document.getElementById('song-title').innerText = "UP NEXT: " + safeNextTrackStr;
+            document.getElementById('artist-name').innerText = safeNextArtistStr;
+            document.getElementById('guitar-key').innerText = safeNextMatch ? safeNextMatch.user_key || "--" : "--";
+            document.getElementById('chords-display').innerText = safeNextMatch ? safeNextMatch.chords || "--" : "--";
+            document.getElementById('notes-display').innerText = safeNextMatch ? safeNextMatch.notes || "--" : "--";
             document.getElementById('live-badge').innerText = "PRE-LOADING NEXT";
 
             if (warningEl) warningEl.style.display = 'none';
@@ -285,9 +306,9 @@ async function fetchCurrentSong() {
 
             if (upNextPanel) {
                 upNextPanel.style.display = 'block';
-                if (nextTrackStr !== "End of Queue") {
-                    if (upNextTitleDisplay) upNextTitleDisplay.innerText = `Up Next: ${nextTrackStr} by ${nextArtistStr}`;
-                    if (upNextKeyDisplay) upNextKeyDisplay.innerText = nextMatch ? `Key: ${nextMatch.user_key || "--"}` : "Key: --";
+                if (safeNextTrackStr !== "End of Queue") {
+                    if (upNextTitleDisplay) upNextTitleDisplay.innerText = `Up Next: ${safeNextTrackStr} by ${safeNextArtistStr}`;
+                    if (upNextKeyDisplay) upNextKeyDisplay.innerText = safeNextMatch ? `Key: ${safeNextMatch.user_key || "--"}` : "Key: --";
                 } else {
                     if (upNextTitleDisplay) upNextTitleDisplay.innerText = "End of Queue";
                     if (upNextKeyDisplay) upNextKeyDisplay.innerText = "--";
@@ -309,46 +330,60 @@ async function fetchCurrentSong() {
         const keyElement = document.getElementById('guitar-key');
         const editBtn = document.getElementById('edit-vault-btn');
 
-        if (!match && !isTransition) {
-            syncBtn.style.display = "";
-            syncBtn.className = "sync-status-btn sync-status-red";
-            syncBtn.style.backgroundColor = "";
-            syncBtn.innerText = "ADD NEW";
-            syncBtn.onclick = () => openStandaloneEditModal(null);
-            keyElement.classList.add('missing');
-            editBtn.style.display = "none";
-        } else if (!isTransition) {
-            syncBtn.style.display = "";
-            keyElement.classList.remove('missing');
-            editBtn.style.display = "";
-            editBtn.onclick = () => openStandaloneEditModal(match.id);
-
-            if (isExactMatch) {
-                syncBtn.className = "sync-status-btn sync-status-green";
+        // 🔥 THE SECONDARY FRINGE FIX FOR MOBILE
+        if (isTransition) {
+            if (syncBtn) syncBtn.style.display = "none";
+            if (editBtn) editBtn.style.display = "none";
+        } else if (!match) {
+            if (syncBtn) {
+                syncBtn.style.display = "";
+                syncBtn.className = "sync-status-btn sync-status-red";
                 syncBtn.style.backgroundColor = "";
-                syncBtn.innerText = "SYNCED";
-                syncBtn.onclick = null;
-            } else if (match.spotify_id === track.id) {
-                syncBtn.className = "sync-status-btn sync-status-yellow";
-                syncBtn.style.backgroundColor = "";
-                syncBtn.innerText = "UPDATE TEXT";
-                syncBtn.title = `DB: ${match.title} | Spotify: ${currentTrackTitle}`;
-                syncBtn.onclick = () => openSyncModal(currentTrackTitle, currentTrackArtist);
-            } else if (!match.spotify_id || match.spotify_id.trim() === "") {
-                syncBtn.className = "sync-status-btn sync-status-yellow";
-                syncBtn.style.backgroundColor = "";
-                syncBtn.innerText = "LINK ID";
-                syncBtn.title = `Fuzzy matched to: ${match.title}`;
-                syncBtn.onclick = () => openSyncModal(currentTrackTitle, currentTrackArtist);
-            } else {
-                syncBtn.className = "sync-status-btn";
-                syncBtn.style.backgroundColor = "#d97706";
-                syncBtn.innerText = "ADD NEW VERSION";
-                syncBtn.title = `Fuzzy matched to: ${match.title}`;
+                syncBtn.innerText = "ADD NEW";
                 syncBtn.onclick = () => openStandaloneEditModal(null);
             }
+            if (keyElement) keyElement.classList.add('missing');
+            if (editBtn) editBtn.style.display = "none";
         } else {
-            syncBtn.style.display = "none";
+            if (syncBtn) syncBtn.style.display = "";
+            if (keyElement) keyElement.classList.remove('missing');
+            if (editBtn) {
+                editBtn.style.display = "";
+                editBtn.onclick = () => openStandaloneEditModal(match.id);
+            }
+
+            if (isExactMatch) {
+                if (syncBtn) {
+                    syncBtn.className = "sync-status-btn sync-status-green";
+                    syncBtn.style.backgroundColor = "";
+                    syncBtn.innerText = "SYNCED";
+                    syncBtn.onclick = null;
+                }
+            } else if (match.spotify_id === track.id) {
+                if (syncBtn) {
+                    syncBtn.className = "sync-status-btn sync-status-yellow";
+                    syncBtn.style.backgroundColor = "";
+                    syncBtn.innerText = "UPDATE TEXT";
+                    syncBtn.title = `DB: ${match.title} | Spotify: ${currentTrackTitle}`;
+                    syncBtn.onclick = () => openSyncModal(currentTrackTitle, currentTrackArtist);
+                }
+            } else if (!match.spotify_id || match.spotify_id.trim() === "") {
+                if (syncBtn) {
+                    syncBtn.className = "sync-status-btn sync-status-yellow";
+                    syncBtn.style.backgroundColor = "";
+                    syncBtn.innerText = "LINK ID";
+                    syncBtn.title = `Fuzzy matched to: ${match.title}`;
+                    syncBtn.onclick = () => openSyncModal(currentTrackTitle, currentTrackArtist);
+                }
+            } else {
+                if (syncBtn) {
+                    syncBtn.className = "sync-status-btn";
+                    syncBtn.style.backgroundColor = "#d97706";
+                    syncBtn.innerText = "ADD NEW VERSION";
+                    syncBtn.title = `Fuzzy matched to: ${match.title}`;
+                    syncBtn.onclick = () => openStandaloneEditModal(null);
+                }
+            }
         }
     } catch (err) { console.error("Spotify fetch error", err); }
 }
