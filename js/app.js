@@ -184,7 +184,7 @@ async function fetchCurrentSong() {
 
     try {
         let [playerRes, queueRes] = await Promise.all([
-            fetch('https://api.spotify.com/v1/me/player', { headers: { 'Authorization': `Bearer ${token}` } }),
+            fetch('https://api.spotify.com/v1/me/player/currently-playing', { headers: { 'Authorization': `Bearer ${token}` } }),
             fetch('https://api.spotify.com/v1/me/player/queue', { headers: { 'Authorization': `Bearer ${token}` } })
         ]);
 
@@ -193,7 +193,7 @@ async function fetchCurrentSong() {
             if (refreshed) {
                 token = localStorage.getItem('spotify_access_token');
                 [playerRes, queueRes] = await Promise.all([
-                    fetch('https://api.spotify.com/v1/me/player', { headers: { 'Authorization': `Bearer ${token}` } }),
+                    fetch('https://api.spotify.com/v1/me/player/currently-playing', { headers: { 'Authorization': `Bearer ${token}` } }),
                     fetch('https://api.spotify.com/v1/me/player/queue', { headers: { 'Authorization': `Bearer ${token}` } })
                 ]);
             } else return;
@@ -250,12 +250,13 @@ async function fetchCurrentSong() {
         };
 
         const remainingMs = totalDurationMs - localProgressMs;
-        const isTransition = (totalDurationMs > 20000 && remainingMs <= 20000 && latestData.isPlaying);
+        let isTransition = (totalDurationMs > 20000 && remainingMs <= 20000 && latestData.isPlaying);
 
         // ==========================================
-        // 🔥 THE TRANSITION LOCK
+        // 🔥 THE STICKY TRANSITION LOCK
         // ==========================================
         if (isTransition) {
+            // 1. We are in the final 20 seconds. Lock the UI.
             if (!activeTransitionLock || activeTransitionLock.spotifyId !== currentSpotifyTrackId) {
                 activeTransitionLock = {
                     spotifyId: currentSpotifyTrackId,
@@ -264,8 +265,19 @@ async function fetchCurrentSong() {
                     nextMatch: nextMatch
                 };
             }
-        } else {
-            activeTransitionLock = null;
+        } else if (activeTransitionLock) {
+            // 2. We are NOT natively in the transition window anymore. Why?
+            if (currentSpotifyTrackId !== activeTransitionLock.spotifyId) {
+                // A. The song officially changed to a new ID! Safe to unlock.
+                activeTransitionLock = null;
+            } else if (localProgressMs > 5000 && remainingMs > 20000) {
+                // B. You manually scrubbed backward into the middle of the song. Safe to unlock.
+                activeTransitionLock = null;
+            } else {
+                // C. SPOTIFY LAG: It is reporting the old ID, but progress is 0:00 or paused.
+                // FORCE the UI to stay in "Up Next" mode until the new ID arrives!
+                isTransition = true;
+            }
         }
 
         const safeNextTrackStr = activeTransitionLock ? activeTransitionLock.nextTrackStr : nextTrackStr;
@@ -435,6 +447,10 @@ async function controlPlayback(action) {
 
     if (action === 'next' || action === 'previous' || action === 'restart') {
         localProgressMs = 0; lastSyncTimestamp = Date.now();
+
+        // 🔥 ADD THIS: Instantly break the sticky lock on manual skip/restart
+        activeTransitionLock = null;
+
         document.getElementById('progress-fill').style.width = '0%';
         if (action !== 'restart') document.getElementById('song-title').innerText = "Changing track...";
     }
