@@ -761,7 +761,7 @@ function clearSearch() {
 
 const camelotWheelData = [
     { num: 1, min: "1A", minKey: "G#m", minHex: "#6df2d9", maj: "1B", majKey: "B", majHex: "#49eccc" },
-    { num: 2, min: "2A", minKey: "Ebm", minHex: "#8df1ac", maj: "2B", majKey: "F#", majHex: "#5eec87" },
+    { num: 2, min: "2A", minKey: "D#m", minHex: "#8df1ac", maj: "2B", majKey: "F#", majHex: "#5eec87" },
     { num: 3, min: "3A", minKey: "Bbm", minHex: "#b7f492", maj: "3B", majKey: "Db", majHex: "#94f059" },
     { num: 4, min: "4A", minKey: "Fm", minHex: "#e6d8a5", maj: "4B", majKey: "Ab", majHex: "#ddc876" },
     { num: 5, min: "5A", minKey: "Cm", minHex: "#fabfa3", maj: "5B", majKey: "Eb", majHex: "#f9a081" },
