@@ -296,6 +296,10 @@ async function fetchCurrentSong() {
             document.getElementById('guitar-key').innerText = safeNextMatch ? safeNextMatch.user_key || "--" : "--";
             document.getElementById('chords-display').innerText = safeNextMatch ? safeNextMatch.chords || "--" : "--";
             document.getElementById('notes-display').innerText = safeNextMatch ? safeNextMatch.notes || "--" : "--";
+            
+            // 🔥 UPDATED: Shows the Spotify Est badge for the incoming Up Next song
+            document.getElementById('spotify-est-key').innerText = `Spotify Est: ${safeNextMatch ? safeNextMatch.spotify_camelot || '--' : '--'}`;
+            
             document.getElementById('live-badge').innerText = "PRE-LOADING NEXT";
 
             if (warningEl) warningEl.style.display = 'none';
@@ -326,11 +330,12 @@ async function fetchCurrentSong() {
                     if (upNextKeyDisplay) upNextKeyDisplay.innerText = "--";
                 }
             }
+            
+            document.getElementById('spotify-est-key').innerText = `Spotify Est: ${match ? match.spotify_camelot || '--' : '--'}`;
         }
 
         document.getElementById('track-art').src = latestData.albumArt;
-        document.getElementById('spotify-est-key').innerText = `Spotify Est: ${match ? match.spotify_camelot || '--' : '--'}`;
-
+        
         const playIcon = document.getElementById('play-icon');
         if (latestData.isPlaying) {
             playIcon.innerHTML = '<path d="M5.5 3.5A1.5 1.5 0 0 1 7 5v6a1.5 1.5 0 0 1-3 0V5a1.5 1.5 0 0 1 1.5-1.5zm5 0A1.5 1.5 0 0 1 12 5v6a1.5 1.5 0 0 1-3 0V5a1.5 1.5 0 0 1 1.5-1.5z"/>';
@@ -540,6 +545,11 @@ async function saveEdits() {
         }
 
         localStorage.setItem('speckify_vault', JSON.stringify(localVaultCache));
+        
+        // 🔥 UPDATED: Instantly sets the UI counter to reflect the newly pushed data
+        const countEl = document.getElementById('song-count');
+        if (countEl) countEl.textContent = localVaultCache.length;
+
         runLocalSearch();
         fetchCurrentSong();
         document.getElementById('edit-modal').style.display = 'none';
