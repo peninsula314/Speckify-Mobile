@@ -120,56 +120,57 @@
         </div>
 
         <div id="explorer-view" class="card secondary-card">
-            <div class="explorer-header"
-                style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 15px;">
-                <h3 style="margin: 0;">Vault Explorer <span style="position: relative; display: inline-block;">
+            <div class="explorer-header">
+                <h3 class="explorer-title">
+                    Vault Explorer
+                    <span class="explorer-count-wrap">
                         <span id="song-count">--</span> <span style="margin-left: 2px;">Songs</span>
-
-                        <button onclick="forceVaultSync()"
-                            style="position: absolute; right: -24px; top: -1px; background: none; border: none; cursor: pointer; font-size: 13px; transition: transform 0.2s;"
-                            title="Pull latest changes from cloud" onmouseover="this.style.transform='rotate(45deg)'"
-                            onmouseout="this.style.transform='rotate(0deg)'">🔄</button>
+                        <button id="force-sync-btn" onclick="forceVaultSync()" class="refresh-vault-btn"
+                            title="Pull latest changes from cloud">🔄</button>
                     </span>
                 </h3>
-                <button onclick="openStandaloneEditModal(null, true)"
-                    style="background: var(--accent); color: white; border: none; padding: 6px 12px; border-radius: 5px; font-weight: bold; cursor: pointer; font-size: 13px;">
+                <button onclick="openStandaloneEditModal(null, true)" class="add-new-btn">
                     + Add New
                 </button>
             </div>
 
-            <div class="search-controls" style="display: flex; gap: 10px; margin-bottom: 15px; flex-direction: column;">
-                <div style="position: relative; width: 100%;">
+            <div class="search-controls">
+                <div class="search-input-wrap">
                     <input type="text" id="vault-search" placeholder="Search by title, artist, key, or chords..."
-                        oninput="runLocalSearch()"
-                        style="width: 100%; padding: 12px; padding-right: 40px; border-radius: 5px; background: #222; color: #fff; border: 1px solid #444; font-size: 16px; box-sizing: border-box;">
+                        oninput="runLocalSearch()" class="vault-search-input">
 
-                    <button onclick="clearSearch()"
-                        style="position: absolute; right: 5px; top: 50%; transform: translateY(-50%); background: #333; border: none; color: white; border-radius: 50%; width: 30px; height: 30px; cursor: pointer; font-size: 16px; font-weight: bold; line-height: 1;">
+                    <button onclick="clearSearch()" class="clear-search-btn" title="Clear search & filters">
                         ×
                     </button>
                 </div>
 
-                <select id="vault-sort" onchange="runLocalSearch()"
-                    style="padding: 12px; border-radius: 5px; background: #222; color: #fff; border: 1px solid #444; font-size: 16px;">
-                    <option value="artist">Sort by Artist</option>
-                    <option value="title">Sort by Title</option>
-                    <option value="user_key">Sort by Key</option>
-                </select>
+                <div class="filter-row">
+                    <select id="vault-filter-artist" class="vault-select" onchange="runLocalSearch()">
+                        <option value="">All Artists</option>
+                    </select>
+
+                    <select id="vault-filter-key" class="vault-select" onchange="runLocalSearch()">
+                        <option value="">All Keys</option>
+                    </select>
+
+                    <select id="vault-sort" class="vault-select" onchange="runLocalSearch()">
+                        <option value="artist">Sort: Artist</option>
+                        <option value="title">Sort: Title</option>
+                        <option value="user_key">Sort: Key</option>
+                    </select>
+                </div>
             </div>
 
-            <div id="explorer-results">
-                <p style="color: #888; text-align: center;">Type to search the vault...</p>
-            </div>
+            <div id="explorer-results"></div>
 
-            <div id="pagination-controls"
-                style="display: none; justify-content: space-between; align-items: center; margin-top: 10px; padding: 10px; background: #1a1b20; border-radius: 5px;">
-                <button id="prev-page-btn" onclick="changePage(-1)"
-                    style="padding: 8px 15px; background: #333; color: white; border: none; border-radius: 3px; font-weight: bold;">Prev</button>
-                <span id="page-indicator" style="color: #bbb; font-size: 14px;">Page 1</span>
-                <button id="next-page-btn" onclick="changePage(1)"
-                    style="padding: 8px 15px; background: #333; color: white; border: none; border-radius: 3px; font-weight: bold;">Next</button>
+            <div id="pagination-controls" class="pagination-controls" style="display: none;">
+                <button id="prev-page-btn" onclick="changePage(-1)" class="page-btn">Prev</button>
+                <span id="page-indicator" style="color: #bbb; font-size: 13px;">Page 1 of 1</span>
+                <button id="next-page-btn" onclick="changePage(1)" class="page-btn">Next</button>
             </div>
         </div>
+
+        <!-- ADD / EDIT MODAL -->
         <div id="edit-modal" class="modal-overlay" style="display: none;">
             <div class="modal-content" style="max-width: 400px;">
                 <h3 id="modal-title" class="modal-title modal-title-spaced">Vault Entry</h3>
@@ -200,6 +201,7 @@
             </div>
         </div>
 
+        <!-- SYNC MODAL -->
         <div id="sync-modal" class="modal-overlay" style="display: none;">
             <div class="modal-content">
                 <h3 class="modal-title">Sync Current Spotify Track</h3>
@@ -213,7 +215,22 @@
             </div>
         </div>
 
-        <div class="footer-status" id="status-footer">LIVE CONNECTION: Mobile Engine initialized.</div>
+        <!-- DELETE CONFIRMATION MODAL -->
+        <div id="delete-modal" class="modal-overlay" style="display: none;">
+            <div class="modal-content" style="max-width: 360px;">
+                <h3 class="modal-title">Delete Vault Entry?</h3>
+                <p class="modal-desc">
+                    Are you sure you want to permanently delete <strong id="delete-song-details"
+                        class="warning-text">--</strong> from your vault? This action cannot be undone.
+                </p>
+                <div class="modal-buttons">
+                    <button class="modal-btn cancel" onclick="closeDeleteModal()">Cancel</button>
+                    <button id="confirm-delete-btn" class="modal-btn danger"
+                        onclick="confirmDeleteSong()">Delete</button>
+                </div>
+            </div>
+        </div>
+
     </div>
 
     <script src="js/app.js"></script>
