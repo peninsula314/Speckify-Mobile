@@ -7,8 +7,11 @@
     <title>Speckify Mobile</title>
     <link rel="stylesheet" href="css/styles.css">
     <script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2"></script>
-    <link rel="manifest" href="/manifest.json">
+    <link rel="manifest" href="manifest.json">
+    <link rel="icon" type="image/png" href="icon-192.png">
+    <link rel="apple-touch-icon" href="icon-192.png">
     <meta name="theme-color" content="#0d0e11">
+    <meta name="mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-capable" content="yes">
     <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
 </head>
@@ -22,7 +25,7 @@
             <button id="spotify-login-btn" class="modal-btn confirm login-link">Connect to Spotify</button>
         </div>
 
-        <div id="dashboard-view" class="card primary-card">
+        <div id="dashboard-view" class="card primary-card" style="display: none;">
             <div class="header">
                 <div class="logo">SPECKIFY</div>
                 <div style="display: flex; gap: 10px; align-items: center;">
@@ -129,7 +132,7 @@
                             title="Pull latest changes from cloud">🔄</button>
                     </span>
                 </h3>
-                <button onclick="openStandaloneEditModal(null, true)" class="add-new-btn">
+                <button onclick="openStandaloneEditModal(null)" class="add-new-btn">
                     + Add New
                 </button>
             </div>
@@ -210,7 +213,7 @@
                 </p>
                 <div class="modal-buttons">
                     <button class="modal-btn cancel" onclick="closeSyncModal()">Cancel</button>
-                    <button class="modal-btn confirm" onclick="confirmMetadataSync()">Confirm</button>
+                    <button id="confirm-sync-btn" class="modal-btn confirm" onclick="confirmMetadataSync()">Confirm</button>
                 </div>
             </div>
         </div>

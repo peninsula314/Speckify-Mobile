@@ -1,0 +1,10 @@
+# OS & Editor Artifacts
+.DS_Store
+Thumbs.db
+*.log
+
+# Local Tooling / Optional Dev Artifacts
+.env
+.env.*
+.wrangler/
+node_modules/

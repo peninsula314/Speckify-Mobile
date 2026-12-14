@@ -4,9 +4,13 @@
 const SUPABASE_URL = 'https://rdquiazrxmprmjsxlqom.supabase.co';
 const SUPABASE_KEY = 'eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJpc3MiOiJzdXBhYmFzZSIsInJlZiI6InJkcXVpYXpyeG1wcm1qc3hscW9tIiwicm9sZSI6ImFub24iLCJpYXQiOjE3Nzg2NDQ2OTMsImV4cCI6MjA5NDIyMDY5M30.kn8qVA7qmwJxap6m2scd4PgyXoaD3eKAZF8XBQ-W2ts';
 const SPOTIFY_CLIENT_ID = '059c5b9b66164856b74f30bff474b505';
-const REDIRECT_URI = 'https://speckify-mobile.pages.dev/';
+const REDIRECT_URI = (window.location.hostname === '127.0.0.1' || window.location.hostname === 'localhost')
+    ? (window.location.origin + window.location.pathname)
+    : 'https://speckify-mobile.pages.dev/';
 
-const supabaseClient = window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+const supabaseClient = window.supabase
+    ? window.supabase.createClient(SUPABASE_URL, SUPABASE_KEY)
+    : null;
 
 // Global State
 let localVaultCache = [];
@@ -19,13 +23,39 @@ let currentTrackTitle = "";
 let currentTrackArtist = "";
 let currentVaultId = null;
 let editingStandaloneId = null;
+let pendingSpotifyMeta = null;
 let pendingDeleteId = null;
 let activeTransitionLock = null; // PREVENTS UI JUMPING DURING API LAG
+let knownBaseArtistKeys = new Set();
+
+// Polling, Auth & Debounce Guards
+let heartbeatInterval = null;
+let inFlightRefresh = null;
+let inFlightSongFetch = null;
+let lastSongFetchAt = 0;
+let isActionPending = false;
+let playbackTimeouts = [];
 
 // Smooth Timer State
 let totalDurationMs = 0;
 let localProgressMs = 0;
 let lastSyncTimestamp = Date.now();
+
+const DEFAULT_ART_SVG = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' viewBox='0 0 100 100'><rect width='100' height='100' fill='%231e222d'/><text x='50%' y='50%' dominant-baseline='middle' text-anchor='middle' fill='%238e99b0' font-size='10'>No Artwork</text></svg>";
+
+// Single-artist names that legitimately contain commas
+const PROTECTED_COMMA_ARTISTS = new Set([
+    "tyler, the creator",
+    "earth, wind & fire",
+    "earth, wind and fire",
+    "crosby, stills & nash",
+    "crosby, stills, nash & young",
+    "blood, sweat & tears",
+    "emerson, lake & palmer",
+    "peter, paul and mary",
+    "peter, paul & mary",
+    "10,000 maniacs"
+]);
 
 // Unified text normalizer: Fixes apostrophe search bug (' vs ’) and accents
 const normalizeText = (str) => {
@@ -37,6 +67,58 @@ const normalizeText = (str) => {
         .replace(/\s+/g, " ")
         .trim();
 };
+
+// Canonical artist key for deduplicating case/apostrophe variants (e.g., Maddy O'Neal vs Maddy O'neal)
+const normalizeArtistKey = (name) => {
+    return (name || "")
+        .toLowerCase()
+        .normalize("NFD").replace(/[\u0300-\u036f]/g, "")
+        .replace(/[’‘`´]/g, "'")
+        .replace(/\s+/g, " ")
+        .trim();
+};
+
+function splitPrimaryArtistTokens(rawArtist) {
+    const trimmed = (rawArtist || "").trim();
+    if (!trimmed) return [];
+    if (PROTECTED_COMMA_ARTISTS.has(normalizeArtistKey(trimmed))) {
+        return [trimmed];
+    }
+    return trimmed
+        .split(/\s*(?:,|;|\s+(?:feat\.?|ft\.?|featuring|with)\s+)\s*/i)
+        .map(part => part.trim())
+        .filter(Boolean);
+}
+
+function extractSongArtists(rawArtist, baseKeys = knownBaseArtistKeys) {
+    const primaryParts = splitPrimaryArtistTokens(rawArtist);
+    if (primaryParts.length === 0) return [];
+
+    const hadMultiplePrimary = primaryParts.length > 1;
+    const finalArtists = [];
+    const seenKeys = new Set();
+
+    primaryParts.forEach(part => {
+        let subParts = [part];
+        if (!PROTECTED_COMMA_ARTISTS.has(normalizeArtistKey(part)) && /\s+(?:&|and)\s+/i.test(part)) {
+            const candidateParts = part.split(/\s+(?:&|and)\s+/i).map(p => p.trim()).filter(Boolean);
+            // Split "A and B" / "A & B" if part of a comma list ("A, B and C") or if any side is a known artist
+            if (candidateParts.length > 1 && (hadMultiplePrimary || candidateParts.some(p => baseKeys.has(normalizeArtistKey(p))))) {
+                subParts = candidateParts;
+            }
+        }
+
+        subParts.forEach(artistName => {
+            const key = normalizeArtistKey(artistName);
+            if (key && !seenKeys.has(key)) {
+                seenKeys.add(key);
+                finalArtists.push(artistName);
+            }
+        });
+    });
+
+    return finalArtists;
+}
 
 // ==========================================
 // 2. SPOTIFY PKCE AUTHENTICATION & REFRESH
@@ -71,50 +153,107 @@ async function loginToSpotify() {
 
 async function exchangeToken(code) {
     const codeVerifier = localStorage.getItem('spotify_code_verifier');
+    window.history.replaceState({}, document.title, window.location.pathname);
+
+    if (!codeVerifier) {
+        if (localStorage.getItem('spotify_access_token')) {
+            await bootApp();
+        } else {
+            setAuthViewState(false);
+        }
+        return;
+    }
+
     const body = new URLSearchParams({
         grant_type: 'authorization_code', code: code, redirect_uri: REDIRECT_URI,
         client_id: SPOTIFY_CLIENT_ID, code_verifier: codeVerifier
-    });
-
-    const response = await fetch('https://accounts.spotify.com/api/token', {
-        method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body
-    });
-
-    if (response.ok) {
-        const data = await response.json();
-        localStorage.setItem('spotify_access_token', data.access_token);
-        localStorage.setItem('spotify_refresh_token', data.refresh_token);
-        window.history.replaceState({}, document.title, REDIRECT_URI);
-        latestData.isLoggedIn = true;
-        bootApp();
-    }
-}
-
-// INVISIBLE REFRESH
-async function refreshSpotifyToken() {
-    const refreshToken = localStorage.getItem('spotify_refresh_token');
-    if (!refreshToken) return false;
-
-    const body = new URLSearchParams({
-        grant_type: 'refresh_token', refresh_token: refreshToken, client_id: SPOTIFY_CLIENT_ID
     });
 
     try {
         const response = await fetch('https://accounts.spotify.com/api/token', {
             method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body
         });
+
         if (response.ok) {
             const data = await response.json();
             localStorage.setItem('spotify_access_token', data.access_token);
             if (data.refresh_token) localStorage.setItem('spotify_refresh_token', data.refresh_token);
-            return true;
+            localStorage.removeItem('spotify_code_verifier');
+            await bootApp();
+            return;
         }
-    } catch (e) { console.error("Token refresh failed", e); }
+    } catch (err) {
+        console.error("Token exchange failed:", err);
+    }
 
-    latestData.isLoggedIn = false;
-    document.getElementById('login-view').style.display = 'block';
-    document.getElementById('dashboard-view').style.display = 'none';
-    return false;
+    if (localStorage.getItem('spotify_access_token')) {
+        await bootApp();
+    } else {
+        setAuthViewState(false);
+    }
+}
+
+function setAuthViewState(isLoggedIn) {
+    latestData.isLoggedIn = isLoggedIn;
+    document.getElementById('login-view').style.display = isLoggedIn ? 'none' : 'block';
+    document.getElementById('dashboard-view').style.display = isLoggedIn ? 'block' : 'none';
+    document.getElementById('explorer-view').style.display = 'block';
+}
+
+function startHeartbeat() {
+    if (heartbeatInterval) clearInterval(heartbeatInterval);
+    heartbeatInterval = setInterval(fetchCurrentSong, 10000);
+}
+
+// INVISIBLE REFRESH (Deduplicated to prevent PKCE refresh-token rotation races)
+async function refreshSpotifyToken() {
+    if (inFlightRefresh) return inFlightRefresh;
+
+    inFlightRefresh = (async () => {
+        const refreshToken = localStorage.getItem('spotify_refresh_token');
+        if (!refreshToken) {
+            setAuthViewState(false);
+            return false;
+        }
+
+        const body = new URLSearchParams({
+            grant_type: 'refresh_token', refresh_token: refreshToken, client_id: SPOTIFY_CLIENT_ID
+        });
+
+        try {
+            const response = await fetch('https://accounts.spotify.com/api/token', {
+                method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body
+            });
+            if (response.ok) {
+                const data = await response.json();
+                localStorage.setItem('spotify_access_token', data.access_token);
+                if (data.refresh_token) localStorage.setItem('spotify_refresh_token', data.refresh_token);
+                return true;
+            }
+
+            // Only force manual login when Spotify explicitly rejects the refresh token
+            if (response.status === 400 || response.status === 401) {
+                console.warn("Spotify refresh token expired or revoked. Requiring login.");
+                localStorage.removeItem('spotify_access_token');
+                localStorage.removeItem('spotify_refresh_token');
+                if (heartbeatInterval) {
+                    clearInterval(heartbeatInterval);
+                    heartbeatInterval = null;
+                }
+                setAuthViewState(false);
+                return false;
+            }
+        } catch (e) {
+            // Transient 5G / offline drop: preserve logged-in dashboard & offline vault state
+            console.warn("Token refresh skipped (transient/offline):", e.message);
+        }
+
+        return false;
+    })().finally(() => {
+        inFlightRefresh = null;
+    });
+
+    return inFlightRefresh;
 }
 
 // ==========================================
@@ -124,17 +263,44 @@ const escapeHtml = (text) => {
     return (text || "").toString().replace(/[&<"'>]/g, (m) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' }[m]));
 };
 
+function loadVaultFromStorage() {
+    const offlineData = localStorage.getItem('speckify_vault');
+    if (!offlineData) return false;
+
+    try {
+        const parsed = JSON.parse(offlineData);
+        if (Array.isArray(parsed)) {
+            localVaultCache = parsed;
+            const countEl = document.getElementById('song-count');
+            if (countEl) countEl.textContent = localVaultCache.length;
+            populateExplorerFilters();
+            runLocalSearch();
+            return true;
+        }
+    } catch (err) {
+        console.warn("Corrupt speckify_vault in localStorage, clearing:", err.message);
+        localStorage.removeItem('speckify_vault');
+    }
+    return false;
+}
+
 async function loadFullVault() {
     const countEl = document.getElementById('song-count');
     try {
-        countEl.textContent = "Syncing...";
+        if (!supabaseClient) throw new Error("Supabase client unavailable");
+        if (!localVaultCache.length && countEl) countEl.textContent = "Syncing...";
         let allData = [];
         let keepFetching = true;
         let from = 0;
         const pageSize = 1000;
 
         while (keepFetching) {
-            const { data: pageData, error } = await supabaseClient.from('harmonic_vault').select('*').order('artist', { ascending: true }).range(from, from + pageSize - 1);
+            const { data: pageData, error } = await supabaseClient
+                .from('harmonic_vault')
+                .select('*')
+                .order('artist', { ascending: true })
+                .order('id', { ascending: true })
+                .range(from, from + pageSize - 1);
             if (error) throw error;
             if (pageData && pageData.length > 0) allData = allData.concat(pageData);
             if (!pageData || pageData.length < pageSize) keepFetching = false;
@@ -143,16 +309,12 @@ async function loadFullVault() {
 
         localVaultCache = allData;
         localStorage.setItem('speckify_vault', JSON.stringify(localVaultCache));
-        countEl.textContent = localVaultCache.length;
+        if (countEl) countEl.textContent = localVaultCache.length;
         populateExplorerFilters();
         runLocalSearch();
     } catch (err) {
-        const offlineData = localStorage.getItem('speckify_vault');
-        if (offlineData) {
-            localVaultCache = JSON.parse(offlineData);
-            countEl.textContent = localVaultCache.length;
-            populateExplorerFilters();
-            runLocalSearch();
+        if (!localVaultCache.length && !loadVaultFromStorage() && countEl) {
+            countEl.innerHTML = `<button onclick="loadFullVault()" style="background:none; border:none; color:var(--warning); cursor:pointer; font-weight:bold;">Retry</button>`;
         }
     }
 }
@@ -162,18 +324,59 @@ function populateExplorerFilters() {
     const keySelect = document.getElementById('vault-filter-key');
     if (!artistSelect || !keySelect) return;
 
-    const currentArtist = artistSelect.value;
+    const currentArtistKey = normalizeArtistKey(artistSelect.value);
     const currentKey = keySelect.value;
 
-    const artists = new Set();
+    // Pass 1: Build known individual artist keys from solo & comma/feat-separated entries
+    const passOneKeys = new Set();
+    localVaultCache.forEach(song => {
+        splitPrimaryArtistTokens(song.artist).forEach(token => {
+            const key = normalizeArtistKey(token);
+            if (key) passOneKeys.add(key);
+        });
+    });
+    knownBaseArtistKeys = passOneKeys;
+
+    // Pass 2: Extract individual artists (including "CloZee and Maddy O'neal") & pick canonical display casing
+    const artistVariants = new Map();
     const keys = new Set();
 
     localVaultCache.forEach(song => {
-        if (song.artist && song.artist.trim()) artists.add(song.artist.trim());
-        if (song.user_key && song.user_key.trim()) keys.add(song.user_key.trim());
+        extractSongArtists(song.artist, knownBaseArtistKeys).forEach(artistName => {
+            const normKey = normalizeArtistKey(artistName);
+            if (!artistVariants.has(normKey)) {
+                artistVariants.set(normKey, new Map());
+            }
+            const counts = artistVariants.get(normKey);
+            counts.set(artistName, (counts.get(artistName) || 0) + 1);
+        });
+
+        if (song.user_key && song.user_key.trim()) {
+            keys.add(song.user_key.trim());
+        }
     });
 
-    const sortedArtists = Array.from(artists).sort((a, b) => a.localeCompare(b));
+    const countUpper = (str) => (str.match(/[A-Z]/g) || []).length;
+    const canonicalArtists = [];
+
+    artistVariants.forEach((countsMap) => {
+        let bestLabel = "";
+        let bestCount = -1;
+        let bestUpper = -1;
+
+        countsMap.forEach((count, label) => {
+            const upper = countUpper(label);
+            if (count > bestCount || (count === bestCount && upper > bestUpper)) {
+                bestLabel = label;
+                bestCount = count;
+                bestUpper = upper;
+            }
+        });
+
+        if (bestLabel) canonicalArtists.push(bestLabel);
+    });
+
+    const sortedArtists = canonicalArtists.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
     const sortedKeys = Array.from(keys).sort((a, b) => a.localeCompare(b));
 
     artistSelect.innerHTML = '<option value="">All Artists</option>' +
@@ -182,7 +385,10 @@ function populateExplorerFilters() {
     keySelect.innerHTML = '<option value="">All Keys</option>' +
         sortedKeys.map(k => `<option value="${escapeHtml(k)}">${escapeHtml(k)}</option>`).join('');
 
-    artistSelect.value = sortedArtists.includes(currentArtist) ? currentArtist : "";
+    const matchedArtist = currentArtistKey
+        ? sortedArtists.find(a => normalizeArtistKey(a) === currentArtistKey)
+        : "";
+    artistSelect.value = matchedArtist || "";
     keySelect.value = sortedKeys.includes(currentKey) ? currentKey : "";
 }
 
@@ -221,9 +427,20 @@ function matchLocal(spotifyId, rawTitle, artistArray) {
 // ==========================================
 // 4. LIVE SPOTIFY POLLING & UP NEXT
 // ==========================================
-async function fetchCurrentSong() {
-    if (!latestData.isLoggedIn) return;
+function fetchCurrentSong() {
+    if (!latestData.isLoggedIn || isActionPending) return Promise.resolve();
+    if (inFlightSongFetch) return inFlightSongFetch;
+
+    inFlightSongFetch = runFetchCurrentSong().finally(() => {
+        inFlightSongFetch = null;
+    });
+    return inFlightSongFetch;
+}
+
+async function runFetchCurrentSong() {
+    lastSongFetchAt = Date.now();
     let token = localStorage.getItem('spotify_access_token');
+    if (!token) return;
 
     try {
         let [playerRes, queueRes] = await Promise.all([
@@ -242,30 +459,46 @@ async function fetchCurrentSong() {
             } else return;
         }
 
-        if (playerRes.status === 204 || playerRes.status > 400) {
+        if (playerRes.status === 429) {
+            const retryAfter = Number(playerRes.headers.get('Retry-After')) || 60;
+            console.warn(`Rate limited by Spotify. Sleeping ${retryAfter}s.`);
+            if (heartbeatInterval) {
+                clearInterval(heartbeatInterval);
+                heartbeatInterval = null;
+            }
+            setTimeout(startHeartbeat, retryAfter * 1000);
+            return;
+        }
+
+        if (playerRes.status === 204 || playerRes.status >= 400) {
+            latestData.isPlaying = false;
             document.getElementById('song-title').innerText = "Playback Paused";
             document.getElementById('artist-name').innerText = "Start playing on Spotify";
             return;
         }
 
         const data = await playerRes.json();
-        if (!data || !data.item) return;
+        if (!data || !data.item) {
+            latestData.isPlaying = false;
+            return;
+        }
 
         const track = data.item;
-        currentSpotifyTrackId = track.id;
-        currentTrackTitle = track.name;
-        currentTrackArtist = track.artists.map(a => a.name).join(', ');
+        const trackArtists = Array.isArray(track.artists) ? track.artists : [];
+        currentSpotifyTrackId = track.id || null;
+        currentTrackTitle = track.name || "";
+        currentTrackArtist = trackArtists.map(a => a.name).filter(Boolean).join(', ');
 
-        localProgressMs = data.progress_ms;
-        totalDurationMs = track.duration_ms;
+        localProgressMs = data.progress_ms || 0;
+        totalDurationMs = track.duration_ms || 0;
         lastSyncTimestamp = Date.now();
-        latestData.isPlaying = data.is_playing;
+        latestData.isPlaying = Boolean(data.is_playing);
 
-        const match = matchLocal(track.id, currentTrackTitle, track.artists);
+        const match = matchLocal(currentSpotifyTrackId, currentTrackTitle, trackArtists);
         currentVaultId = match ? match.id : null;
 
         const isExactMatch = match &&
-            match.spotify_id === track.id &&
+            match.spotify_id === currentSpotifyTrackId &&
             match.title === currentTrackTitle &&
             match.artist === currentTrackArtist;
 
@@ -277,9 +510,10 @@ async function fetchCurrentSong() {
             const queueData = await queueRes.json();
             if (queueData.queue && queueData.queue.length > 0) {
                 const nextItem = queueData.queue[0];
-                nextTrackStr = nextItem.name;
-                nextArtistStr = nextItem.artists.map(a => a.name).join(', ');
-                nextMatch = matchLocal(nextItem.id, nextItem.name, nextItem.artists);
+                const nextArtists = Array.isArray(nextItem.artists) ? nextItem.artists : [];
+                nextTrackStr = nextItem.name || "";
+                nextArtistStr = nextArtists.map(a => a.name).filter(Boolean).join(', ');
+                nextMatch = matchLocal(nextItem.id, nextTrackStr, nextArtists);
             }
         }
 
@@ -287,8 +521,10 @@ async function fetchCurrentSong() {
             ...latestData,
             title: currentTrackTitle,
             artist: currentTrackArtist,
-            albumArt: track.album.images[0]?.url || "",
-            spotifyId: track.id,
+            album: track.album?.name || "Unknown Album",
+            albumArt: track.album?.images?.[0]?.url || "",
+            spotifyUrl: track.external_urls?.spotify || "",
+            spotifyId: currentSpotifyTrackId,
             matchFound: !!match,
             vaultId: currentVaultId,
             inherited: match ? match : null
@@ -326,9 +562,6 @@ async function fetchCurrentSong() {
         const upNextKeyDisplay = document.getElementById('next-guitar-key');
         const warningEl = document.getElementById('vault-warning');
         const keyElement = document.getElementById('guitar-key');
-
-        // Always keep #guitar-key green
-        if (keyElement) keyElement.classList.remove('missing');
 
         if (isTransition) {
             if (upNextPanel) upNextPanel.style.display = 'none';
@@ -372,7 +605,7 @@ async function fetchCurrentSong() {
             document.getElementById('spotify-est-key').innerText = `Spotify Est: ${match ? match.spotify_camelot || '--' : '--'}`;
         }
 
-        document.getElementById('track-art').src = latestData.albumArt;
+        document.getElementById('track-art').src = latestData.albumArt || DEFAULT_ART_SVG;
         document.getElementById('prog-total').innerText = formatMs(totalDurationMs);
 
         const playIcon = document.getElementById('play-icon');
@@ -394,7 +627,7 @@ async function fetchCurrentSong() {
                 syncBtn.className = "sync-status-btn sync-status-red";
                 syncBtn.style.backgroundColor = "";
                 syncBtn.innerText = "ADD NEW";
-                syncBtn.onclick = () => openStandaloneEditModal(null);
+                syncBtn.onclick = () => openStandaloneEditModal(null, true);
             }
             if (editBtn) editBtn.style.display = "none";
         } else {
@@ -411,7 +644,7 @@ async function fetchCurrentSong() {
                     syncBtn.innerText = "SYNCED";
                     syncBtn.onclick = null;
                 }
-            } else if (match.spotify_id === track.id) {
+            } else if (match.spotify_id === currentSpotifyTrackId) {
                 if (syncBtn) {
                     syncBtn.className = "sync-status-btn sync-status-yellow";
                     syncBtn.style.backgroundColor = "";
@@ -433,7 +666,10 @@ async function fetchCurrentSong() {
                     syncBtn.style.backgroundColor = "#d97706";
                     syncBtn.innerText = "ADD NEW VERSION";
                     syncBtn.title = `Fuzzy matched to: ${match.title}`;
-                    syncBtn.onclick = () => openStandaloneEditModal(null);
+                    syncBtn.onclick = () => openStandaloneEditModal(null, true, match);
+                }
+                if (editBtn) {
+                    editBtn.onclick = () => openStandaloneEditModal(null, true, match);
                 }
             }
         }
@@ -451,8 +687,8 @@ function formatMs(ms) {
 }
 
 setInterval(() => {
-    if (latestData.isPlaying && totalDurationMs > 0 && localProgressMs < totalDurationMs) {
-        const timePassedSinceSync = Date.now() - lastSyncTimestamp;
+    if (totalDurationMs > 0) {
+        const timePassedSinceSync = latestData.isPlaying ? (Date.now() - lastSyncTimestamp) : 0;
         const realProgressMs = Math.min(localProgressMs + timePassedSinceSync, totalDurationMs);
         const percent = (realProgressMs / totalDurationMs) * 100;
 
@@ -466,15 +702,33 @@ setInterval(() => {
             totEl.innerText = formatMs(totalDurationMs);
         }
 
-        if (realProgressMs >= totalDurationMs) fetchCurrentSong();
+        if (realProgressMs >= totalDurationMs && latestData.isPlaying && (Date.now() - lastSongFetchAt > 2000)) {
+            fetchCurrentSong();
+        }
     }
 }, 1000);
 
 // ==========================================
 // 6. PLAYBACK CONTROLS
 // ==========================================
+async function sendSpotifyCommand(url, method) {
+    let token = localStorage.getItem('spotify_access_token');
+    let res = await fetch(url, { method, headers: { 'Authorization': `Bearer ${token}` } });
+    if (res.status === 401) {
+        const refreshed = await refreshSpotifyToken();
+        if (refreshed) {
+            token = localStorage.getItem('spotify_access_token');
+            res = await fetch(url, { method, headers: { 'Authorization': `Bearer ${token}` } });
+        }
+    }
+    return res;
+}
+
 async function controlPlayback(action) {
-    const token = localStorage.getItem('spotify_access_token');
+    isActionPending = true;
+    playbackTimeouts.forEach(clearTimeout);
+    playbackTimeouts = [];
+
     let method = 'PUT';
     let url = `https://api.spotify.com/v1/me/player/${action}`;
 
@@ -492,28 +746,67 @@ async function controlPlayback(action) {
 
         document.getElementById('progress-fill').style.width = '0%';
         document.getElementById('prog-current').innerText = "0:00";
-        if (action !== 'restart') document.getElementById('song-title').innerText = "Changing track...";
+        if (action !== 'restart') {
+            document.getElementById('song-title').innerText = "Changing track...";
+            document.getElementById('artist-name').innerText = "Syncing with Spotify...";
+        }
     }
 
-    await fetch(url, { method: method, headers: { 'Authorization': `Bearer ${token}` } });
-    setTimeout(fetchCurrentSong, 800);
+    try {
+        await sendSpotifyCommand(url, method);
+        playbackTimeouts.push(setTimeout(() => {
+            isActionPending = false;
+            fetchCurrentSong();
+        }, 800));
+    } catch (err) {
+        console.warn("Playback error:", err);
+        isActionPending = false;
+    }
 }
 
 async function togglePlayPause() {
+    isActionPending = true;
+    playbackTimeouts.forEach(clearTimeout);
+    playbackTimeouts = [];
+
     const action = latestData.isPlaying ? 'pause' : 'play';
     latestData.isPlaying = !latestData.isPlaying;
     lastSyncTimestamp = Date.now();
 
-    const token = localStorage.getItem('spotify_access_token');
-    await fetch(`https://api.spotify.com/v1/me/player/${action}`, { method: 'PUT', headers: { 'Authorization': `Bearer ${token}` } });
-    setTimeout(fetchCurrentSong, 500);
+    const playIcon = document.getElementById('play-icon');
+    if (playIcon) {
+        if (latestData.isPlaying) {
+            playIcon.innerHTML = '<path d="M5.5 3.5A1.5 1.5 0 0 1 7 5v6a1.5 1.5 0 0 1-3 0V5a1.5 1.5 0 0 1 1.5-1.5zm5 0A1.5 1.5 0 0 1 12 5v6a1.5 1.5 0 0 1-3 0V5a1.5 1.5 0 0 1 1.5-1.5z"/>';
+        } else {
+            playIcon.innerHTML = '<path d="M10.804 8 5 4.633v6.734L10.804 8zm.792-.696a.802.802 0 0 1 0 1.392l-6.363 3.692C4.713 12.69 4 12.345 4 11.692V4.308c0-.653.713-.998 1.233-.696l6.363 3.692z"/>';
+        }
+    }
+
+    try {
+        await sendSpotifyCommand(`https://api.spotify.com/v1/me/player/${action}`, 'PUT');
+        playbackTimeouts.push(setTimeout(() => {
+            isActionPending = false;
+            fetchCurrentSong();
+        }, 600));
+    } catch (err) {
+        console.warn("Playback toggle error:", err);
+        isActionPending = false;
+    }
 }
 
 // ==========================================
 // 7. DATABASE MODALS, WRITING & DELETION
 // ==========================================
-function openStandaloneEditModal(vaultId, isManualNew = false) {
+function openStandaloneEditModal(vaultId, prefillFromSpotify = false, inheritedMatch = null) {
     editingStandaloneId = vaultId;
+    pendingSpotifyMeta = (!vaultId && prefillFromSpotify && currentSpotifyTrackId)
+        ? {
+            spotifyId: currentSpotifyTrackId,
+            album: latestData.album || undefined,
+            spotifyUrl: latestData.spotifyUrl || undefined
+        }
+        : null;
+
     document.getElementById('modal-title').innerText = vaultId ? "Edit Vault Entry" : "Add New Song";
     document.getElementById('edit-modal').style.display = 'flex';
 
@@ -527,32 +820,36 @@ function openStandaloneEditModal(vaultId, isManualNew = false) {
             document.getElementById('edit-chords').value = song.chords || "";
             document.getElementById('edit-notes').value = song.notes || "";
         }
-    } else if (isManualNew) {
+    } else if (prefillFromSpotify) {
+        document.getElementById('edit-title').value = currentTrackTitle || "";
+        document.getElementById('edit-artist').value = currentTrackArtist || "";
+        document.getElementById('edit-key').value = inheritedMatch ? (inheritedMatch.user_key || "") : "";
+        document.getElementById('edit-spotify-camelot').value = inheritedMatch ? (inheritedMatch.spotify_camelot || "") : "";
+        document.getElementById('edit-chords').value = inheritedMatch ? (inheritedMatch.chords || "") : "";
+        document.getElementById('edit-notes').value = inheritedMatch ? (inheritedMatch.notes || "") : "";
+        setTimeout(() => document.getElementById('edit-key')?.focus(), 0);
+    } else {
         document.getElementById('edit-title').value = "";
         document.getElementById('edit-artist').value = "";
         document.getElementById('edit-key').value = "";
         document.getElementById('edit-spotify-camelot').value = "";
         document.getElementById('edit-chords').value = "";
         document.getElementById('edit-notes').value = "";
-    } else {
-        document.getElementById('edit-title').value = currentTrackTitle || "";
-        document.getElementById('edit-artist').value = currentTrackArtist || "";
-        document.getElementById('edit-key').value = latestData.inherited ? latestData.inherited.user_key || "" : "";
-        document.getElementById('edit-spotify-camelot').value = latestData.inherited ? latestData.inherited.spotify_camelot || "" : "";
-        document.getElementById('edit-chords').value = latestData.inherited ? latestData.inherited.chords || "" : "";
-        document.getElementById('edit-notes').value = latestData.inherited ? latestData.inherited.notes || "" : "";
+        setTimeout(() => document.getElementById('edit-title')?.focus(), 0);
     }
 }
 
 async function saveEdits() {
+    if (!editingStandaloneId && document.getElementById('modal-title').innerText !== "Add New Song") return;
+
     const saveBtn = document.getElementById('save-edit-btn');
     saveBtn.innerText = "Saving...";
     saveBtn.disabled = true;
 
     const isNew = !editingStandaloneId;
     const songData = {
-        title: document.getElementById('edit-title').value.trim(),
-        artist: document.getElementById('edit-artist').value.trim(),
+        title: document.getElementById('edit-title').value.trim() || 'Unknown Title',
+        artist: document.getElementById('edit-artist').value.trim() || 'Unknown Artist',
         user_key: document.getElementById('edit-key').value.trim(),
         spotify_camelot: document.getElementById('edit-spotify-camelot').value.trim(),
         chords: document.getElementById('edit-chords').value.trim(),
@@ -560,15 +857,9 @@ async function saveEdits() {
     };
 
     if (isNew) {
-        if (
-            currentSpotifyTrackId &&
-            normalizeText(songData.title) === normalizeText(currentTrackTitle) &&
-            normalizeText(songData.artist) === normalizeText(currentTrackArtist)
-        ) {
-            songData.spotify_id = currentSpotifyTrackId;
-        } else {
-            songData.spotify_id = null;
-        }
+        songData.spotify_id = pendingSpotifyMeta?.spotifyId || null;
+        if (pendingSpotifyMeta?.album !== undefined) songData.album = pendingSpotifyMeta.album;
+        if (pendingSpotifyMeta?.spotifyUrl !== undefined) songData.spotify_url = pendingSpotifyMeta.spotifyUrl;
     }
 
     try {
@@ -588,9 +879,10 @@ async function saveEdits() {
         const countEl = document.getElementById('song-count');
         if (countEl) countEl.textContent = localVaultCache.length;
 
+        pendingSpotifyMeta = null;
         populateExplorerFilters();
         runLocalSearch();
-        fetchCurrentSong();
+        await fetchCurrentSong();
         document.getElementById('edit-modal').style.display = 'none';
     } catch (err) {
         console.error("Failed to save:", err);
@@ -654,26 +946,45 @@ function closeSyncModal() {
 
 async function confirmMetadataSync() {
     if (!latestData.vaultId || !latestData.spotifyId) return;
+    const confirmBtn = document.getElementById('confirm-sync-btn');
+    if (confirmBtn) {
+        confirmBtn.innerText = "Syncing...";
+        confirmBtn.disabled = true;
+    }
+
+    const updatePayload = {
+        spotify_id: latestData.spotifyId,
+        title: latestData.title,
+        artist: latestData.artist,
+        album: latestData.album,
+        spotify_url: latestData.spotifyUrl
+    };
+
     try {
         const { error } = await supabaseClient.from('harmonic_vault')
-            .update({ spotify_id: latestData.spotifyId, title: latestData.title, artist: latestData.artist })
+            .update(updatePayload)
             .eq('id', latestData.vaultId);
 
         if (error) throw error;
 
         const index = localVaultCache.findIndex(s => String(s.id) === String(latestData.vaultId));
         if (index !== -1) {
-            localVaultCache[index].spotify_id = latestData.spotifyId;
-            localVaultCache[index].title = latestData.title;
-            localVaultCache[index].artist = latestData.artist;
+            localVaultCache[index] = { ...localVaultCache[index], ...updatePayload };
             localStorage.setItem('speckify_vault', JSON.stringify(localVaultCache));
         }
 
         populateExplorerFilters();
         runLocalSearch();
         closeSyncModal();
-        fetchCurrentSong();
-    } catch (err) { console.error("Sync Failed", err); }
+        await fetchCurrentSong();
+    } catch (err) {
+        console.error("Sync Failed", err);
+    } finally {
+        if (confirmBtn) {
+            confirmBtn.innerText = "Confirm";
+            confirmBtn.disabled = false;
+        }
+    }
 }
 
 async function executeDirectLink(vaultId, buttonElement) {
@@ -684,19 +995,26 @@ async function executeDirectLink(vaultId, buttonElement) {
     const originalText = buttonElement.innerText;
     buttonElement.innerText = "LINKING...";
     buttonElement.style.background = "#e5a93b";
+    buttonElement.disabled = true;
+
+    const updatePayload = {
+        spotify_id: latestData.spotifyId,
+        title: latestData.title,
+        artist: latestData.artist,
+        album: latestData.album,
+        spotify_url: latestData.spotifyUrl
+    };
 
     try {
         const { error } = await supabaseClient.from('harmonic_vault')
-            .update({ spotify_id: latestData.spotifyId, title: latestData.title, artist: latestData.artist })
+            .update(updatePayload)
             .eq('id', vaultId);
 
         if (error) throw error;
 
         const index = localVaultCache.findIndex(s => String(s.id) === String(vaultId));
         if (index !== -1) {
-            localVaultCache[index].spotify_id = latestData.spotifyId;
-            localVaultCache[index].title = latestData.title;
-            localVaultCache[index].artist = latestData.artist;
+            localVaultCache[index] = { ...localVaultCache[index], ...updatePayload };
             localStorage.setItem('speckify_vault', JSON.stringify(localVaultCache));
         }
 
@@ -705,7 +1023,7 @@ async function executeDirectLink(vaultId, buttonElement) {
         buttonElement.disabled = true;
         populateExplorerFilters();
         runLocalSearch();
-        fetchCurrentSong();
+        await fetchCurrentSong();
     } catch (err) {
         buttonElement.innerText = "FAILED";
         buttonElement.style.background = "#cf222e";
@@ -736,9 +1054,13 @@ function runLocalSearch() {
     }
 
     const searchTokens = normalizeText(rawSearchTerm).split(/\s+/).filter(Boolean);
+    const targetArtistKey = filterArtist ? normalizeArtistKey(filterArtist) : "";
 
     currentSearchArray = localVaultCache.filter(song => {
-        if (filterArtist && (song.artist || "").trim() !== filterArtist) return false;
+        if (targetArtistKey) {
+            const songArtistKeys = extractSongArtists(song.artist, knownBaseArtistKeys).map(normalizeArtistKey);
+            if (!songArtistKeys.includes(targetArtistKey)) return false;
+        }
         if (filterKey && (song.user_key || "").trim() !== filterKey) return false;
 
         if (searchTokens.length > 0) {
@@ -828,15 +1150,9 @@ function changePage(direction) {
 // 9. INITIALIZATION (BOOT)
 // ==========================================
 async function bootApp() {
-    document.getElementById('login-view').style.display = 'none';
-    document.getElementById('dashboard-view').style.display = 'block';
-    document.getElementById('explorer-view').style.display = 'block';
-
-    await loadFullVault();
-
-    // Start Spotify Heartbeat Loop
-    fetchCurrentSong();
-    setInterval(fetchCurrentSong, 10000);
+    setAuthViewState(true);
+    await fetchCurrentSong();
+    startHeartbeat();
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
@@ -845,21 +1161,29 @@ document.addEventListener('DOMContentLoaded', async () => {
     injectWheelIcon('edit-key', 'standard');
     injectWheelIcon('edit-spotify-camelot', 'camelot');
 
+    // Instant localStorage vault preload (<10ms offline/5G startup), then cloud sync in background
+    loadVaultFromStorage();
+    const vaultSyncPromise = loadFullVault();
+
     const urlParams = new URLSearchParams(window.location.search);
-    let code = urlParams.get('code');
+    const code = urlParams.get('code');
 
     if (code) {
         await exchangeToken(code);
     } else if (localStorage.getItem('spotify_access_token')) {
-        latestData.isLoggedIn = true;
-        bootApp();
+        await bootApp();
     } else {
-        document.getElementById('login-view').style.display = 'block';
+        setAuthViewState(false);
+    }
+
+    await vaultSyncPromise;
+    if (latestData.isLoggedIn) {
+        await fetchCurrentSong();
     }
 });
 
-if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('/sw.js').then(() => console.log('Service Worker Registered'));
+if ('serviceWorker' in navigator && window.location.protocol === 'https:') {
+    navigator.serviceWorker.register('./sw.js').then(() => console.log('Service Worker Registered'));
 }
 
 async function forceVaultSync() {
