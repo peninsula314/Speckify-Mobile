@@ -396,7 +396,7 @@ body {
     height: 100%;
     background-color: var(--accent);
     width: 0%;
-    transition: width 1s linear;
+    transition: width 0.25s linear;
 }
 
 .progress-times {

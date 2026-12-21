@@ -30,16 +30,24 @@ let knownBaseArtistKeys = new Set();
 
 // Polling, Auth & Debounce Guards
 let heartbeatInterval = null;
+let followUpPollTimeout = null;
 let inFlightRefresh = null;
 let inFlightSongFetch = null;
 let lastSongFetchAt = 0;
 let isActionPending = false;
+let isSkippingTrack = false;
+let actionSeq = 0;
 let playbackTimeouts = [];
+let lastTrackKey = "";
+let verifiedQueueState = null;
 
 // Smooth Timer State
 let totalDurationMs = 0;
 let localProgressMs = 0;
 let lastSyncTimestamp = Date.now();
+let lastProgressTrackKey = "";
+let lastProgressPercent = 0;
+let wasInTransitionWindow = false;
 
 const DEFAULT_ART_SVG = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' viewBox='0 0 100 100'><rect width='100' height='100' fill='%231e222d'/><text x='50%' y='50%' dominant-baseline='middle' text-anchor='middle' fill='%238e99b0' font-size='10'>No Artwork</text></svg>";
 
@@ -205,6 +213,14 @@ function startHeartbeat() {
     heartbeatInterval = setInterval(fetchCurrentSong, 10000);
 }
 
+function fetchWithTimeout(url, options = {}, timeoutMs = 8000) {
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+    return fetch(url, { ...options, signal: controller.signal }).finally(() => {
+        clearTimeout(timeoutId);
+    });
+}
+
 // INVISIBLE REFRESH (Deduplicated to prevent PKCE refresh-token rotation races)
 async function refreshSpotifyToken() {
     if (inFlightRefresh) return inFlightRefresh;
@@ -221,9 +237,9 @@ async function refreshSpotifyToken() {
         });
 
         try {
-            const response = await fetch('https://accounts.spotify.com/api/token', {
+            const response = await fetchWithTimeout('https://accounts.spotify.com/api/token', {
                 method: 'POST', headers: { 'Content-Type': 'application/x-www-form-urlencoded' }, body: body
-            });
+            }, 8000);
             if (response.ok) {
                 const data = await response.json();
                 localStorage.setItem('spotify_access_token', data.access_token);
@@ -425,8 +441,501 @@ function matchLocal(spotifyId, rawTitle, artistArray) {
 }
 
 // ==========================================
-// 4. LIVE SPOTIFY POLLING & UP NEXT
+// 4. LIVE SPOTIFY POLLING, QUEUE RECONCILIATION & UP NEXT
 // ==========================================
+function getTrackKey(spotifyId, title, artist) {
+    if (spotifyId) return `id:${spotifyId}`;
+    const normTitle = normalizeText(title);
+    if (!normTitle) return "";
+    return `meta:${normTitle}|${normalizeText(artist)}`;
+}
+
+function extractTrackInfo(item) {
+    if (!item) return null;
+    const artistsRaw = Array.isArray(item.artists) ? item.artists : [];
+    const artist = artistsRaw.map(a => a.name).filter(Boolean).join(', ');
+    const title = item.name || "";
+    const spotifyId = item.id || null;
+    const trackKey = getTrackKey(spotifyId, title, artist);
+    if (!trackKey) return null;
+
+    return {
+        spotifyId,
+        trackKey,
+        title,
+        artist,
+        artistsRaw,
+        albumArt: item.album?.images?.[0]?.url || "",
+        durationMs: item.duration_ms || 0
+    };
+}
+
+function reconcileQueueSnapshot({
+    currentInfo,
+    progressMs,
+    remainingMs,
+    queueData,
+    prevVerifiedQueue,
+    previousTrackKey,
+    justChangedTrack
+}) {
+    if (!queueData) {
+        if (prevVerifiedQueue && prevVerifiedQueue.forTrackKey === currentInfo.trackKey) {
+            return {
+                nextInfo: prevVerifiedQueue.nextInfo,
+                verifiedQueue: prevVerifiedQueue,
+                needsResync: false
+            };
+        }
+        return {
+            nextInfo: null,
+            verifiedQueue: null,
+            needsResync: true
+        };
+    }
+
+    const qList = Array.isArray(queueData.queue) ? queueData.queue : [];
+    const qCurrentInfo = extractTrackInfo(queueData.currently_playing);
+    const q0 = extractTrackInfo(qList[0]);
+    const q1 = extractTrackInfo(qList[1]);
+    const q2 = extractTrackInfo(qList[2]);
+
+    let chosenNext = q0;
+    let chosenFollowingKey = q1 ? q1.trackKey : "";
+    let needsResync = false;
+
+    if (qCurrentInfo && qCurrentInfo.trackKey !== currentInfo.trackKey) {
+        // /currently-playing and /queue straddled a track boundary
+        if (q0 && q0.trackKey === currentInfo.trackKey) {
+            // /queue is 1 track behind: q0 is already playing now, so q1 is the true Up Next
+            chosenNext = q1;
+            chosenFollowingKey = q2 ? q2.trackKey : "";
+            needsResync = true;
+        } else if (previousTrackKey && qCurrentInfo.trackKey === previousTrackKey) {
+            // User jumped directly to a new track while /queue still reflects the old context
+            chosenNext = q0;
+            chosenFollowingKey = q1 ? q1.trackKey : "";
+            needsResync = true;
+        } else if (
+            !justChangedTrack &&
+            remainingMs <= 25000 &&
+            (!prevVerifiedQueue || !prevVerifiedQueue.nextTrackKey || qCurrentInfo.trackKey === prevVerifiedQueue.nextTrackKey)
+        ) {
+            // /queue advanced 1 track ahead milliseconds before /currently-playing flipped
+            chosenNext = qCurrentInfo;
+            chosenFollowingKey = q0 ? q0.trackKey : "";
+            needsResync = true;
+        }
+    } else if (q0 && q0.trackKey === currentInfo.trackKey && progressMs < 8000) {
+        // Guard against Spotify briefly leaving the newly started song unpopped at queue[0]
+        const isIntentionalDuplicate = Boolean(
+            prevVerifiedQueue &&
+            prevVerifiedQueue.forTrackKey !== currentInfo.trackKey &&
+            prevVerifiedQueue.nextTrackKey === currentInfo.trackKey &&
+            prevVerifiedQueue.followingTrackKey === currentInfo.trackKey
+        );
+        if (!isIntentionalDuplicate) {
+            chosenNext = q1;
+            chosenFollowingKey = q2 ? q2.trackKey : "";
+            needsResync = true;
+        }
+    }
+
+    // Guard against Spotify's gapless pre-buffer popping queue[0] ~10-15s before the current song finishes
+    if (
+        prevVerifiedQueue &&
+        prevVerifiedQueue.forTrackKey === currentInfo.trackKey &&
+        prevVerifiedQueue.nextInfo &&
+        prevVerifiedQueue.nextTrackKey &&
+        remainingMs <= 25000
+    ) {
+        const poppedToEmpty = !chosenNext && !prevVerifiedQueue.followingTrackKey;
+        const poppedToFollowing = Boolean(
+            chosenNext &&
+            prevVerifiedQueue.followingTrackKey &&
+            chosenNext.trackKey === prevVerifiedQueue.followingTrackKey &&
+            chosenNext.trackKey !== prevVerifiedQueue.nextTrackKey
+        );
+
+        if (poppedToEmpty || poppedToFollowing) {
+            return {
+                nextInfo: prevVerifiedQueue.nextInfo,
+                verifiedQueue: prevVerifiedQueue,
+                needsResync: false
+            };
+        }
+    }
+
+    const verifiedQueue = {
+        forTrackKey: currentInfo.trackKey,
+        nextTrackKey: chosenNext ? chosenNext.trackKey : "",
+        followingTrackKey: chosenFollowingKey,
+        nextInfo: chosenNext || null
+    };
+
+    return {
+        nextInfo: chosenNext || null,
+        verifiedQueue,
+        needsResync
+    };
+}
+
+function scheduleFollowUpPoll(delayMs = 1100) {
+    if (followUpPollTimeout) clearTimeout(followUpPollTimeout);
+    followUpPollTimeout = setTimeout(() => {
+        followUpPollTimeout = null;
+        if (latestData.isLoggedIn && !isActionPending) {
+            fetchCurrentSong();
+        }
+    }, delayMs);
+}
+
+function getInterpolatedProgressMs() {
+    if (totalDurationMs <= 0) return 0;
+    const elapsed = latestData.isPlaying ? Math.max(0, Date.now() - lastSyncTimestamp) : 0;
+    return Math.min(localProgressMs + elapsed, totalDurationMs);
+}
+
+function updateProgressUI(forceInstant = false) {
+    const bar = document.getElementById('progress-fill');
+    const curEl = document.getElementById('prog-current');
+    const totEl = document.getElementById('prog-total');
+    if (!bar || !curEl || !totEl) return;
+
+    if (isSkippingTrack) {
+        bar.style.transition = 'none';
+        bar.style.width = '0%';
+        void bar.offsetWidth;
+        bar.style.transition = '';
+        curEl.innerText = "0:00";
+        lastProgressPercent = 0;
+        return;
+    }
+
+    let displayProgressMs = 0;
+    let displayDurationMs = totalDurationMs;
+    let progressTrackKey = getTrackKey(currentSpotifyTrackId, currentTrackTitle, currentTrackArtist);
+
+    if (activeTransitionLock && activeTransitionLock.handoffStartedAt) {
+        const handoffDuration = activeTransitionLock.nextDurationMs || 0;
+        progressTrackKey = activeTransitionLock.nextTrackKey || "handoff";
+        if (handoffDuration > 0) {
+            const handoffElapsed = latestData.isPlaying
+                ? Math.max(0, Date.now() - activeTransitionLock.handoffStartedAt)
+                : 0;
+            displayProgressMs = Math.min(handoffElapsed, handoffDuration);
+            displayDurationMs = handoffDuration;
+        } else {
+            displayProgressMs = 0;
+            displayDurationMs = 0;
+        }
+    } else if (totalDurationMs > 0) {
+        displayProgressMs = getInterpolatedProgressMs();
+        displayDurationMs = totalDurationMs;
+    }
+
+    const percent = displayDurationMs > 0
+        ? Math.min(100, Math.max(0, (displayProgressMs / displayDurationMs) * 100))
+        : 0;
+
+    const shouldSnap = forceInstant ||
+        (progressTrackKey !== lastProgressTrackKey) ||
+        (percent < lastProgressPercent - 1.5);
+
+    if (shouldSnap) {
+        bar.style.transition = 'none';
+        bar.style.width = `${percent}%`;
+        void bar.offsetWidth;
+        bar.style.transition = '';
+    } else {
+        bar.style.width = `${percent}%`;
+    }
+
+    lastProgressTrackKey = progressTrackKey;
+    lastProgressPercent = percent;
+
+    curEl.innerText = formatMs(displayProgressMs);
+    totEl.innerText = formatMs(displayDurationMs);
+}
+
+function renderPausedIdleState() {
+    activeTransitionLock = null;
+    wasInTransitionWindow = false;
+    latestData.isPlaying = false;
+
+    if (!currentTrackTitle) {
+        document.getElementById('song-title').innerText = "Playback Paused";
+        document.getElementById('artist-name').innerText = "Start playing on Spotify";
+        document.getElementById('guitar-key').innerText = "--";
+        document.getElementById('chords-display').innerText = "--";
+        document.getElementById('notes-display').innerText = "--";
+        document.getElementById('spotify-est-key').innerText = "Spotify Est: --";
+        document.getElementById('live-badge').innerText = "LIVE SYNC";
+        const upNextPanel = document.getElementById('up-next-display');
+        const warningEl = document.getElementById('vault-warning');
+        const syncBtn = document.getElementById('sync-status-btn');
+        const editBtn = document.getElementById('edit-vault-btn');
+        if (upNextPanel) upNextPanel.style.display = 'none';
+        if (warningEl) warningEl.style.display = 'none';
+        if (syncBtn) syncBtn.style.display = 'none';
+        if (editBtn) editBtn.style.display = 'none';
+    } else {
+        renderDashboardFromState();
+    }
+
+    const playIcon = document.getElementById('play-icon');
+    if (playIcon) {
+        playIcon.innerHTML = '<path d="M10.804 8 5 4.633v6.734L10.804 8zm.792-.696a.802.802 0 0 1 0 1.392l-6.363 3.692C4.713 12.69 4 12.345 4 11.692V4.308c0-.653.713-.998 1.233-.696l6.363 3.692z"/>';
+    }
+    updateProgressUI(false);
+}
+
+function renderDashboardFromState() {
+    if (!latestData || !latestData.isLoggedIn || isSkippingTrack) return;
+    if (!currentTrackTitle && !activeTransitionLock) return;
+
+    const currentTrackKey = getTrackKey(currentSpotifyTrackId, currentTrackTitle, currentTrackArtist);
+    const trackArtists = Array.isArray(latestData.artistsRaw) ? latestData.artistsRaw : [];
+    const match = matchLocal(currentSpotifyTrackId, currentTrackTitle, trackArtists);
+    currentVaultId = match ? match.id : null;
+    latestData.vaultId = currentVaultId;
+    latestData.matchFound = !!match;
+    latestData.inherited = match ? match : null;
+
+    const isExactMatch = match &&
+        match.spotify_id === currentSpotifyTrackId &&
+        match.title === currentTrackTitle &&
+        match.artist === currentTrackArtist;
+
+    const nextTrackStr = latestData.nextTrack || "End of Queue";
+    const nextArtistStr = latestData.nextArtist || "";
+    const nextArtistsRaw = Array.isArray(latestData.nextArtistsRaw) ? latestData.nextArtistsRaw : [];
+    const hasValidNextTrack = Boolean(nextTrackStr && nextTrackStr !== "End of Queue");
+    const nextMatch = hasValidNextTrack
+        ? matchLocal(latestData.nextSpotifyId, nextTrackStr, nextArtistsRaw)
+        : null;
+
+    const realProgressMs = getInterpolatedProgressMs();
+    const remainingMs = Math.max(0, totalDurationMs - realProgressMs);
+    let isTransition = Boolean(
+        currentTrackKey &&
+        totalDurationMs > 20000 &&
+        remainingMs <= 20000 &&
+        latestData.isPlaying &&
+        hasValidNextTrack
+    );
+
+    const incomingNextKey = hasValidNextTrack
+        ? getTrackKey(latestData.nextSpotifyId, nextTrackStr, nextArtistStr)
+        : "";
+
+    // STICKY TRANSITION LOCK
+    if (isTransition) {
+        if (!activeTransitionLock || activeTransitionLock.trackKey !== currentTrackKey) {
+            activeTransitionLock = {
+                trackKey: currentTrackKey,
+                spotifyId: currentSpotifyTrackId,
+                nextSpotifyId: latestData.nextSpotifyId || null,
+                nextTrackKey: incomingNextKey,
+                nextArtistsRaw: nextArtistsRaw,
+                followingTrackKey: latestData.followingTrackKey || "",
+                nextTrackStr: nextTrackStr,
+                nextArtistStr: nextArtistStr,
+                nextAlbumArt: latestData.nextAlbumArt || "",
+                nextDurationMs: latestData.nextDurationMs || 0,
+                nextMatch: nextMatch,
+                lockedAt: Date.now(),
+                handoffStartedAt: remainingMs <= 0 ? Date.now() : null
+            };
+        } else {
+            if (
+                !activeTransitionLock.handoffStartedAt &&
+                incomingNextKey &&
+                incomingNextKey !== activeTransitionLock.nextTrackKey &&
+                incomingNextKey !== activeTransitionLock.followingTrackKey
+            ) {
+                activeTransitionLock.nextSpotifyId = latestData.nextSpotifyId || null;
+                activeTransitionLock.nextTrackKey = incomingNextKey;
+                activeTransitionLock.nextArtistsRaw = nextArtistsRaw;
+                activeTransitionLock.followingTrackKey = latestData.followingTrackKey || "";
+                activeTransitionLock.nextTrackStr = nextTrackStr;
+                activeTransitionLock.nextArtistStr = nextArtistStr;
+                activeTransitionLock.nextAlbumArt = latestData.nextAlbumArt || "";
+                activeTransitionLock.nextDurationMs = latestData.nextDurationMs || 0;
+                activeTransitionLock.nextMatch = nextMatch;
+            } else {
+                activeTransitionLock.nextMatch = matchLocal(
+                    activeTransitionLock.nextSpotifyId,
+                    activeTransitionLock.nextTrackStr,
+                    activeTransitionLock.nextArtistsRaw
+                );
+            }
+
+            if (remainingMs <= 0 && !activeTransitionLock.handoffStartedAt) {
+                activeTransitionLock.handoffStartedAt = Date.now();
+            }
+        }
+    } else if (activeTransitionLock) {
+        if (!currentTrackKey || currentTrackKey !== activeTransitionLock.trackKey) {
+            activeTransitionLock = null;
+        } else if (remainingMs > 20000) {
+            // If handoffStartedAt was never reached (track never neared 0:00), any jump back >20s left is a manual seek/restart
+            if (!activeTransitionLock.handoffStartedAt) {
+                activeTransitionLock = null;
+            } else {
+                const handoffAge = Date.now() - activeTransitionLock.handoffStartedAt;
+                const repeatedOrRestarted = latestData.isPlaying && (
+                    activeTransitionLock.nextTrackKey === currentTrackKey ||
+                    realProgressMs >= 800
+                );
+                const scrubbedWhilePaused = !latestData.isPlaying && realProgressMs >= 2000;
+                const handoffExpired = handoffAge >= 4500;
+
+                if (repeatedOrRestarted || scrubbedWhilePaused || handoffExpired) {
+                    activeTransitionLock = null;
+                } else {
+                    isTransition = true;
+                }
+            }
+        } else {
+            const stoppedAfterEnd = !latestData.isPlaying &&
+                activeTransitionLock.handoffStartedAt &&
+                (Date.now() - activeTransitionLock.handoffStartedAt >= 4500);
+
+            if (stoppedAfterEnd || !activeTransitionLock.nextTrackStr || activeTransitionLock.nextTrackStr === "End of Queue") {
+                activeTransitionLock = null;
+            } else {
+                isTransition = true;
+            }
+        }
+    }
+
+    wasInTransitionWindow = isTransition;
+
+    const safeNextTrackStr = activeTransitionLock ? activeTransitionLock.nextTrackStr : nextTrackStr;
+    const safeNextArtistStr = activeTransitionLock ? activeTransitionLock.nextArtistStr : nextArtistStr;
+    const safeNextMatch = activeTransitionLock ? activeTransitionLock.nextMatch : nextMatch;
+    const safeNextAlbumArt = activeTransitionLock ? activeTransitionLock.nextAlbumArt : (latestData.nextAlbumArt || "");
+
+    const upNextPanel = document.getElementById('up-next-display');
+    const upNextTitleDisplay = upNextPanel ? upNextPanel.querySelector('.next-song-title') : null;
+    const upNextKeyDisplay = document.getElementById('next-guitar-key');
+    const warningEl = document.getElementById('vault-warning');
+    const keyElement = document.getElementById('guitar-key');
+
+    if (isTransition) {
+        if (upNextPanel) upNextPanel.style.display = 'none';
+        document.getElementById('song-title').innerText = "UP NEXT: " + safeNextTrackStr;
+        document.getElementById('artist-name').innerText = safeNextArtistStr;
+        keyElement.innerText = safeNextMatch ? safeNextMatch.user_key || "--" : "--";
+        document.getElementById('chords-display').innerText = safeNextMatch ? safeNextMatch.chords || "--" : "--";
+        document.getElementById('notes-display').innerText = safeNextMatch ? safeNextMatch.notes || "--" : "--";
+        document.getElementById('spotify-est-key').innerText = `Spotify Est: ${safeNextMatch ? safeNextMatch.spotify_camelot || '--' : '--'}`;
+        document.getElementById('live-badge').innerText = "PRE-LOADING NEXT";
+        document.getElementById('track-art').src = safeNextAlbumArt || latestData.albumArt || DEFAULT_ART_SVG;
+
+        if (warningEl) warningEl.style.display = 'none';
+    } else {
+        document.getElementById('song-title').innerText = currentTrackTitle;
+        document.getElementById('artist-name').innerText = latestData.artist;
+        keyElement.innerText = match ? match.user_key || "--" : "--";
+        document.getElementById('chords-display').innerText = match ? match.chords || "--" : "--";
+        document.getElementById('notes-display').innerText = match ? match.notes || "--" : "--";
+        document.getElementById('live-badge').innerText = "LIVE SYNC";
+        document.getElementById('track-art').src = latestData.albumArt || DEFAULT_ART_SVG;
+
+        if (warningEl) {
+            if (match && !isExactMatch) {
+                warningEl.innerText = `⚠️ Vault Match: ${match.title} by ${match.artist}`;
+                warningEl.style.display = '';
+            } else {
+                warningEl.style.display = 'none';
+            }
+        }
+
+        if (upNextPanel) {
+            upNextPanel.style.display = 'block';
+            if (safeNextTrackStr && safeNextTrackStr !== "End of Queue") {
+                if (upNextTitleDisplay) upNextTitleDisplay.innerText = `Up Next: ${safeNextTrackStr} by ${safeNextArtistStr}`;
+                if (upNextKeyDisplay) upNextKeyDisplay.innerText = safeNextMatch ? `Key: ${safeNextMatch.user_key || "--"}` : "Key: --";
+            } else {
+                if (upNextTitleDisplay) upNextTitleDisplay.innerText = "End of Queue";
+                if (upNextKeyDisplay) upNextKeyDisplay.innerText = "--";
+            }
+        }
+
+        document.getElementById('spotify-est-key').innerText = `Spotify Est: ${match ? match.spotify_camelot || '--' : '--'}`;
+    }
+
+    updateProgressUI(false);
+
+    const playIcon = document.getElementById('play-icon');
+    if (latestData.isPlaying) {
+        playIcon.innerHTML = '<path d="M5.5 3.5A1.5 1.5 0 0 1 7 5v6a1.5 1.5 0 0 1-3 0V5a1.5 1.5 0 0 1 1.5-1.5zm5 0A1.5 1.5 0 0 1 12 5v6a1.5 1.5 0 0 1-3 0V5a1.5 1.5 0 0 1 1.5-1.5z"/>';
+    } else {
+        playIcon.innerHTML = '<path d="M10.804 8 5 4.633v6.734L10.804 8zm.792-.696a.802.802 0 0 1 0 1.392l-6.363 3.692C4.713 12.69 4 12.345 4 11.692V4.308c0-.653.713-.998 1.233-.696l6.363 3.692z"/>';
+    }
+
+    const syncBtn = document.getElementById('sync-status-btn');
+    const editBtn = document.getElementById('edit-vault-btn');
+
+    if (isTransition || !currentTrackTitle) {
+        if (syncBtn) syncBtn.style.display = "none";
+        if (editBtn) editBtn.style.display = "none";
+    } else if (!match) {
+        if (syncBtn) {
+            syncBtn.style.display = "";
+            syncBtn.className = "sync-status-btn sync-status-red";
+            syncBtn.style.backgroundColor = "";
+            syncBtn.innerText = "ADD NEW";
+            syncBtn.onclick = () => openStandaloneEditModal(null, true);
+        }
+        if (editBtn) editBtn.style.display = "none";
+    } else {
+        if (syncBtn) syncBtn.style.display = "";
+        if (editBtn) {
+            editBtn.style.display = "";
+            editBtn.onclick = () => openStandaloneEditModal(match.id);
+        }
+
+        if (isExactMatch) {
+            if (syncBtn) {
+                syncBtn.className = "sync-status-btn sync-status-green";
+                syncBtn.style.backgroundColor = "";
+                syncBtn.innerText = "SYNCED";
+                syncBtn.onclick = null;
+            }
+        } else if (match.spotify_id === currentSpotifyTrackId) {
+            if (syncBtn) {
+                syncBtn.className = "sync-status-btn sync-status-yellow";
+                syncBtn.style.backgroundColor = "";
+                syncBtn.innerText = "UPDATE TEXT";
+                syncBtn.title = `DB: ${match.title} | Spotify: ${currentTrackTitle}`;
+                syncBtn.onclick = () => openSyncModal(currentTrackTitle, currentTrackArtist);
+            }
+        } else if (!match.spotify_id || match.spotify_id.trim() === "") {
+            if (syncBtn) {
+                syncBtn.className = "sync-status-btn sync-status-yellow";
+                syncBtn.style.backgroundColor = "";
+                syncBtn.innerText = "LINK ID";
+                syncBtn.title = `Fuzzy matched to: ${match.title}`;
+                syncBtn.onclick = () => openSyncModal(currentTrackTitle, currentTrackArtist);
+            }
+        } else {
+            if (syncBtn) {
+                syncBtn.className = "sync-status-btn";
+                syncBtn.style.backgroundColor = "#d97706";
+                syncBtn.innerText = "ADD NEW VERSION";
+                syncBtn.title = `Fuzzy matched to: ${match.title}`;
+                syncBtn.onclick = () => openStandaloneEditModal(null, true, match);
+            }
+            if (editBtn) {
+                editBtn.onclick = () => openStandaloneEditModal(null, true, match);
+            }
+        }
+    }
+}
+
 function fetchCurrentSong() {
     if (!latestData.isLoggedIn || isActionPending) return Promise.resolve();
     if (inFlightSongFetch) return inFlightSongFetch;
@@ -437,25 +946,41 @@ function fetchCurrentSong() {
     return inFlightSongFetch;
 }
 
+async function fetchPlayerAndQueue(token) {
+    return Promise.allSettled([
+        fetchWithTimeout('https://api.spotify.com/v1/me/player/currently-playing', {
+            headers: { 'Authorization': `Bearer ${token}` }
+        }, 8000),
+        fetchWithTimeout('https://api.spotify.com/v1/me/player/queue', {
+            headers: { 'Authorization': `Bearer ${token}` }
+        }, 8000)
+    ]);
+}
+
 async function runFetchCurrentSong() {
+    const seqAtStart = actionSeq;
     lastSongFetchAt = Date.now();
     let token = localStorage.getItem('spotify_access_token');
     if (!token) return;
 
     try {
-        let [playerRes, queueRes] = await Promise.all([
-            fetch('https://api.spotify.com/v1/me/player/currently-playing', { headers: { 'Authorization': `Bearer ${token}` } }),
-            fetch('https://api.spotify.com/v1/me/player/queue', { headers: { 'Authorization': `Bearer ${token}` } })
-        ]);
+        let [playerOutcome, queueOutcome] = await fetchPlayerAndQueue(token);
+        if (seqAtStart !== actionSeq || isActionPending) return;
+        if (playerOutcome.status === 'rejected') throw playerOutcome.reason;
+
+        let playerRes = playerOutcome.value;
+        let queueRes = queueOutcome.status === 'fulfilled' ? queueOutcome.value : null;
 
         if (playerRes.status === 401) {
             const refreshed = await refreshSpotifyToken();
+            if (seqAtStart !== actionSeq || isActionPending) return;
             if (refreshed) {
                 token = localStorage.getItem('spotify_access_token');
-                [playerRes, queueRes] = await Promise.all([
-                    fetch('https://api.spotify.com/v1/me/player/currently-playing', { headers: { 'Authorization': `Bearer ${token}` } }),
-                    fetch('https://api.spotify.com/v1/me/player/queue', { headers: { 'Authorization': `Bearer ${token}` } })
-                ]);
+                [playerOutcome, queueOutcome] = await fetchPlayerAndQueue(token);
+                if (seqAtStart !== actionSeq || isActionPending) return;
+                if (playerOutcome.status === 'rejected') throw playerOutcome.reason;
+                playerRes = playerOutcome.value;
+                queueRes = queueOutcome.status === 'fulfilled' ? queueOutcome.value : null;
             } else return;
         }
 
@@ -470,214 +995,158 @@ async function runFetchCurrentSong() {
             return;
         }
 
+        // Ignore transient 5xx responses over cellular so live stage/mobile UI never wipes to paused
+        if (playerRes.status >= 500) {
+            console.warn(`Transient Spotify status ${playerRes.status}, preserving UI state.`);
+            return;
+        }
+
+        // Only promote into early handoff if the locked track was within 5s of finishing AND Spotify hits an unload/204 boundary
+        const prevRemainingMs = totalDurationMs > 0 ? Math.max(0, totalDurationMs - getInterpolatedProgressMs()) : Infinity;
+        const nearFinishBoundary = Boolean(
+            activeTransitionLock &&
+            (activeTransitionLock.handoffStartedAt || (latestData.isPlaying && prevRemainingMs <= 5000))
+        );
+        const canHoldHandoff = () => {
+            if (!nearFinishBoundary || !activeTransitionLock) return false;
+            if (!activeTransitionLock.handoffStartedAt) {
+                activeTransitionLock.handoffStartedAt = Date.now();
+            }
+            return (Date.now() - activeTransitionLock.handoffStartedAt) < 4500;
+        };
+
         if (playerRes.status === 204 || playerRes.status >= 400) {
-            latestData.isPlaying = false;
-            document.getElementById('song-title').innerText = "Playback Paused";
-            document.getElementById('artist-name').innerText = "Start playing on Spotify";
+            if (playerRes.status === 204 && canHoldHandoff()) {
+                // Absorb brief inter-track 204 gap while Spotify loads the incoming song
+                updateProgressUI(false);
+                scheduleFollowUpPoll(900);
+                return;
+            }
+            renderPausedIdleState();
             return;
         }
 
         const data = await playerRes.json();
+        if (seqAtStart !== actionSeq || isActionPending) return;
+
         if (!data || !data.item) {
-            latestData.isPlaying = false;
+            if (canHoldHandoff()) {
+                updateProgressUI(false);
+                scheduleFollowUpPoll(900);
+                return;
+            }
+            renderPausedIdleState();
             return;
         }
 
         const track = data.item;
-        const trackArtists = Array.isArray(track.artists) ? track.artists : [];
-        currentSpotifyTrackId = track.id || null;
-        currentTrackTitle = track.name || "";
-        currentTrackArtist = trackArtists.map(a => a.name).filter(Boolean).join(', ');
-
-        localProgressMs = data.progress_ms || 0;
-        totalDurationMs = track.duration_ms || 0;
-        lastSyncTimestamp = Date.now();
-        latestData.isPlaying = Boolean(data.is_playing);
-
-        const match = matchLocal(currentSpotifyTrackId, currentTrackTitle, trackArtists);
-        currentVaultId = match ? match.id : null;
-
-        const isExactMatch = match &&
-            match.spotify_id === currentSpotifyTrackId &&
-            match.title === currentTrackTitle &&
-            match.artist === currentTrackArtist;
-
-        let nextMatch = null;
-        let nextTrackStr = "End of Queue";
-        let nextArtistStr = "";
-
-        if (queueRes.ok) {
-            const queueData = await queueRes.json();
-            if (queueData.queue && queueData.queue.length > 0) {
-                const nextItem = queueData.queue[0];
-                const nextArtists = Array.isArray(nextItem.artists) ? nextItem.artists : [];
-                nextTrackStr = nextItem.name || "";
-                nextArtistStr = nextArtists.map(a => a.name).filter(Boolean).join(', ');
-                nextMatch = matchLocal(nextItem.id, nextTrackStr, nextArtists);
-            }
+        const currentInfo = extractTrackInfo(track);
+        if (!currentInfo) {
+            renderPausedIdleState();
+            return;
         }
 
+        const rawProgressMs = data.progress_ms || 0;
+        const rawDurationMs = track.duration_ms || 0;
+        const rawIsPlaying = Boolean(data.is_playing);
+        const previousTrackKey = lastTrackKey;
+        const justChangedTrack = Boolean(previousTrackKey && currentInfo.trackKey !== previousTrackKey);
+
+        // Absorb Spotify's ~300ms track-unload state (finishing track reporting 0:00 + paused before new ID arrives)
+        if (
+            activeTransitionLock &&
+            currentInfo.trackKey === activeTransitionLock.trackKey &&
+            !rawIsPlaying &&
+            rawProgressMs < 2000 &&
+            canHoldHandoff()
+        ) {
+            updateProgressUI(false);
+            scheduleFollowUpPoll(900);
+            return;
+        }
+
+        const inActiveHandoff = Boolean(
+            activeTransitionLock &&
+            activeTransitionLock.handoffStartedAt &&
+            (Date.now() - activeTransitionLock.handoffStartedAt < 4500)
+        );
+
+        let queueData = null;
+        if (queueRes && queueRes.ok) {
+            try {
+                queueData = await queueRes.json();
+            } catch (e) {
+                queueData = null;
+            }
+        }
+        if (seqAtStart !== actionSeq || isActionPending) return;
+
+        const remainingMs = Math.max(0, rawDurationMs - rawProgressMs);
+        const reconciled = reconcileQueueSnapshot({
+            currentInfo,
+            progressMs: rawProgressMs,
+            remainingMs,
+            queueData,
+            prevVerifiedQueue: verifiedQueueState,
+            previousTrackKey,
+            justChangedTrack
+        });
+
+        verifiedQueueState = reconciled.verifiedQueue;
+        lastTrackKey = currentInfo.trackKey;
+
+        currentSpotifyTrackId = currentInfo.spotifyId;
+        currentTrackTitle = currentInfo.title;
+        currentTrackArtist = currentInfo.artist;
+
+        // Prevent backward progress bounce right at track boundary if Spotify hasn't flipped yet
+        if (
+            inActiveHandoff &&
+            !justChangedTrack &&
+            rawIsPlaying &&
+            rawDurationMs > 0 &&
+            rawProgressMs > rawDurationMs - 3000
+        ) {
+            localProgressMs = rawDurationMs;
+        } else {
+            localProgressMs = rawProgressMs;
+        }
+
+        totalDurationMs = rawDurationMs;
+        lastSyncTimestamp = Date.now();
+
+        const nextInfo = reconciled.nextInfo;
         latestData = {
             ...latestData,
+            isPlaying: rawIsPlaying,
             title: currentTrackTitle,
             artist: currentTrackArtist,
+            artistsRaw: currentInfo.artistsRaw,
             album: track.album?.name || "Unknown Album",
-            albumArt: track.album?.images?.[0]?.url || "",
+            albumArt: currentInfo.albumArt,
             spotifyUrl: track.external_urls?.spotify || "",
             spotifyId: currentSpotifyTrackId,
-            matchFound: !!match,
-            vaultId: currentVaultId,
-            inherited: match ? match : null
+            nextTrack: nextInfo ? nextInfo.title : "End of Queue",
+            nextArtist: nextInfo ? nextInfo.artist : "",
+            nextArtistsRaw: nextInfo ? nextInfo.artistsRaw : [],
+            nextSpotifyId: nextInfo ? nextInfo.spotifyId : null,
+            nextAlbumArt: nextInfo ? nextInfo.albumArt : "",
+            nextDurationMs: nextInfo ? nextInfo.durationMs : 0,
+            followingTrackKey: reconciled.verifiedQueue?.followingTrackKey || ""
         };
 
-        const remainingMs = totalDurationMs - localProgressMs;
-        let isTransition = (totalDurationMs > 20000 && remainingMs <= 20000 && latestData.isPlaying);
+        renderDashboardFromState();
 
-        // STICKY TRANSITION LOCK
-        if (isTransition) {
-            if (!activeTransitionLock || activeTransitionLock.spotifyId !== currentSpotifyTrackId) {
-                activeTransitionLock = {
-                    spotifyId: currentSpotifyTrackId,
-                    nextTrackStr: nextTrackStr,
-                    nextArtistStr: nextArtistStr,
-                    nextMatch: nextMatch
-                };
-            }
-        } else if (activeTransitionLock) {
-            if (currentSpotifyTrackId !== activeTransitionLock.spotifyId) {
-                activeTransitionLock = null;
-            } else if (localProgressMs > 5000 && remainingMs > 20000) {
-                activeTransitionLock = null;
-            } else {
-                isTransition = true;
-            }
+        if (reconciled.needsResync) {
+            scheduleFollowUpPoll(1200);
         }
-
-        const safeNextTrackStr = activeTransitionLock ? activeTransitionLock.nextTrackStr : nextTrackStr;
-        const safeNextArtistStr = activeTransitionLock ? activeTransitionLock.nextArtistStr : nextArtistStr;
-        const safeNextMatch = activeTransitionLock ? activeTransitionLock.nextMatch : nextMatch;
-
-        const upNextPanel = document.getElementById('up-next-display');
-        const upNextTitleDisplay = upNextPanel ? upNextPanel.querySelector('.next-song-title') : null;
-        const upNextKeyDisplay = document.getElementById('next-guitar-key');
-        const warningEl = document.getElementById('vault-warning');
-        const keyElement = document.getElementById('guitar-key');
-
-        if (isTransition) {
-            if (upNextPanel) upNextPanel.style.display = 'none';
-            document.getElementById('song-title').innerText = "UP NEXT: " + safeNextTrackStr;
-            document.getElementById('artist-name').innerText = safeNextArtistStr;
-            keyElement.innerText = safeNextMatch ? safeNextMatch.user_key || "--" : "--";
-            document.getElementById('chords-display').innerText = safeNextMatch ? safeNextMatch.chords || "--" : "--";
-            document.getElementById('notes-display').innerText = safeNextMatch ? safeNextMatch.notes || "--" : "--";
-            document.getElementById('spotify-est-key').innerText = `Spotify Est: ${safeNextMatch ? safeNextMatch.spotify_camelot || '--' : '--'}`;
-            document.getElementById('live-badge').innerText = "PRE-LOADING NEXT";
-
-            if (warningEl) warningEl.style.display = 'none';
-        } else {
-            document.getElementById('song-title').innerText = currentTrackTitle;
-            document.getElementById('artist-name').innerText = latestData.artist;
-            keyElement.innerText = match ? match.user_key || "--" : "--";
-            document.getElementById('chords-display').innerText = match ? match.chords || "--" : "--";
-            document.getElementById('notes-display').innerText = match ? match.notes || "--" : "--";
-            document.getElementById('live-badge').innerText = "LIVE SYNC";
-
-            if (warningEl) {
-                if (match && !isExactMatch) {
-                    warningEl.innerText = `⚠️ Vault Match: ${match.title} by ${match.artist}`;
-                    warningEl.style.display = '';
-                } else {
-                    warningEl.style.display = 'none';
-                }
-            }
-
-            if (upNextPanel) {
-                upNextPanel.style.display = 'block';
-                if (safeNextTrackStr !== "End of Queue") {
-                    if (upNextTitleDisplay) upNextTitleDisplay.innerText = `Up Next: ${safeNextTrackStr} by ${safeNextArtistStr}`;
-                    if (upNextKeyDisplay) upNextKeyDisplay.innerText = safeNextMatch ? `Key: ${safeNextMatch.user_key || "--"}` : "Key: --";
-                } else {
-                    if (upNextTitleDisplay) upNextTitleDisplay.innerText = "End of Queue";
-                    if (upNextKeyDisplay) upNextKeyDisplay.innerText = "--";
-                }
-            }
-
-            document.getElementById('spotify-est-key').innerText = `Spotify Est: ${match ? match.spotify_camelot || '--' : '--'}`;
-        }
-
-        document.getElementById('track-art').src = latestData.albumArt || DEFAULT_ART_SVG;
-        document.getElementById('prog-total').innerText = formatMs(totalDurationMs);
-
-        const playIcon = document.getElementById('play-icon');
-        if (latestData.isPlaying) {
-            playIcon.innerHTML = '<path d="M5.5 3.5A1.5 1.5 0 0 1 7 5v6a1.5 1.5 0 0 1-3 0V5a1.5 1.5 0 0 1 1.5-1.5zm5 0A1.5 1.5 0 0 1 12 5v6a1.5 1.5 0 0 1-3 0V5a1.5 1.5 0 0 1 1.5-1.5z"/>';
-        } else {
-            playIcon.innerHTML = '<path d="M10.804 8 5 4.633v6.734L10.804 8zm.792-.696a.802.802 0 0 1 0 1.392l-6.363 3.692C4.713 12.69 4 12.345 4 11.692V4.308c0-.653.713-.998 1.233-.696l6.363 3.692z"/>';
-        }
-
-        const syncBtn = document.getElementById('sync-status-btn');
-        const editBtn = document.getElementById('edit-vault-btn');
-
-        if (isTransition) {
-            if (syncBtn) syncBtn.style.display = "none";
-            if (editBtn) editBtn.style.display = "none";
-        } else if (!match) {
-            if (syncBtn) {
-                syncBtn.style.display = "";
-                syncBtn.className = "sync-status-btn sync-status-red";
-                syncBtn.style.backgroundColor = "";
-                syncBtn.innerText = "ADD NEW";
-                syncBtn.onclick = () => openStandaloneEditModal(null, true);
-            }
-            if (editBtn) editBtn.style.display = "none";
-        } else {
-            if (syncBtn) syncBtn.style.display = "";
-            if (editBtn) {
-                editBtn.style.display = "";
-                editBtn.onclick = () => openStandaloneEditModal(match.id);
-            }
-
-            if (isExactMatch) {
-                if (syncBtn) {
-                    syncBtn.className = "sync-status-btn sync-status-green";
-                    syncBtn.style.backgroundColor = "";
-                    syncBtn.innerText = "SYNCED";
-                    syncBtn.onclick = null;
-                }
-            } else if (match.spotify_id === currentSpotifyTrackId) {
-                if (syncBtn) {
-                    syncBtn.className = "sync-status-btn sync-status-yellow";
-                    syncBtn.style.backgroundColor = "";
-                    syncBtn.innerText = "UPDATE TEXT";
-                    syncBtn.title = `DB: ${match.title} | Spotify: ${currentTrackTitle}`;
-                    syncBtn.onclick = () => openSyncModal(currentTrackTitle, currentTrackArtist);
-                }
-            } else if (!match.spotify_id || match.spotify_id.trim() === "") {
-                if (syncBtn) {
-                    syncBtn.className = "sync-status-btn sync-status-yellow";
-                    syncBtn.style.backgroundColor = "";
-                    syncBtn.innerText = "LINK ID";
-                    syncBtn.title = `Fuzzy matched to: ${match.title}`;
-                    syncBtn.onclick = () => openSyncModal(currentTrackTitle, currentTrackArtist);
-                }
-            } else {
-                if (syncBtn) {
-                    syncBtn.className = "sync-status-btn";
-                    syncBtn.style.backgroundColor = "#d97706";
-                    syncBtn.innerText = "ADD NEW VERSION";
-                    syncBtn.title = `Fuzzy matched to: ${match.title}`;
-                    syncBtn.onclick = () => openStandaloneEditModal(null, true, match);
-                }
-                if (editBtn) {
-                    editBtn.onclick = () => openStandaloneEditModal(null, true, match);
-                }
-            }
-        }
-    } catch (err) { console.error("Spotify fetch error", err); }
+    } catch (err) {
+        console.warn("Spotify fetch error:", err.message || err);
+    }
 }
 
 // ==========================================
-// 5. PROGRESS BAR TIMER
+// 5. PROGRESS BAR & TRANSITION CLOCK
 // ==========================================
 function formatMs(ms) {
     const totalSecs = Math.floor(ms / 1000);
@@ -687,47 +1156,123 @@ function formatMs(ms) {
 }
 
 setInterval(() => {
-    if (totalDurationMs > 0) {
-        const timePassedSinceSync = latestData.isPlaying ? (Date.now() - lastSyncTimestamp) : 0;
-        const realProgressMs = Math.min(localProgressMs + timePassedSinceSync, totalDurationMs);
-        const percent = (realProgressMs / totalDurationMs) * 100;
+    if (totalDurationMs > 0 && !isActionPending) {
+        const realProgressMs = getInterpolatedProgressMs();
+        const remainingMs = totalDurationMs - realProgressMs;
+        const hasValidNext = Boolean(latestData.nextTrack && latestData.nextTrack !== "End of Queue");
+        const shouldEnterTransition = Boolean(
+            latestData.isPlaying &&
+            !isSkippingTrack &&
+            totalDurationMs > 20000 &&
+            remainingMs <= 20000 &&
+            hasValidNext
+        );
 
-        const bar = document.getElementById('progress-fill');
-        if (bar) bar.style.width = `${Math.min(percent, 100)}%`;
-
-        const curEl = document.getElementById('prog-current');
-        const totEl = document.getElementById('prog-total');
-        if (curEl && totEl) {
-            curEl.innerText = formatMs(realProgressMs);
-            totEl.innerText = formatMs(totalDurationMs);
+        // Engage the 20-second pre-load on the exact threshold tick without waiting for a 10s poll
+        if (shouldEnterTransition && !wasInTransitionWindow) {
+            renderDashboardFromState();
         }
 
-        if (realProgressMs >= totalDurationMs && latestData.isPlaying && (Date.now() - lastSongFetchAt > 2000)) {
+        if (realProgressMs >= totalDurationMs && latestData.isPlaying) {
+            if (activeTransitionLock && !activeTransitionLock.handoffStartedAt) {
+                activeTransitionLock.handoffStartedAt = Date.now();
+            }
+            if (Date.now() - lastSongFetchAt > 950) {
+                fetchCurrentSong();
+            }
+        } else if (
+            activeTransitionLock &&
+            activeTransitionLock.handoffStartedAt &&
+            (Date.now() - lastSongFetchAt > 950)
+        ) {
             fetchCurrentSong();
         }
+
+        updateProgressUI(false);
     }
-}, 1000);
+}, 250);
 
 // ==========================================
 // 6. PLAYBACK CONTROLS
 // ==========================================
 async function sendSpotifyCommand(url, method) {
     let token = localStorage.getItem('spotify_access_token');
-    let res = await fetch(url, { method, headers: { 'Authorization': `Bearer ${token}` } });
+    let res = await fetchWithTimeout(url, { method, headers: { 'Authorization': `Bearer ${token}` } }, 8000);
     if (res.status === 401) {
         const refreshed = await refreshSpotifyToken();
         if (refreshed) {
             token = localStorage.getItem('spotify_access_token');
-            res = await fetch(url, { method, headers: { 'Authorization': `Bearer ${token}` } });
+            res = await fetchWithTimeout(url, { method, headers: { 'Authorization': `Bearer ${token}` } }, 8000);
         }
     }
     return res;
 }
 
+async function waitForActionDelay(ms) {
+    return new Promise((resolve) => {
+        const timerId = setTimeout(resolve, ms);
+        playbackTimeouts.push(timerId);
+    });
+}
+
+async function confirmSpotifyPlaybackChange(mySeq, action, prevTrackKey) {
+    for (let attempt = 0; attempt < 5; attempt++) {
+        await waitForActionDelay(450);
+        if (mySeq !== actionSeq) return;
+
+        try {
+            let token = localStorage.getItem('spotify_access_token');
+            if (!token) break;
+
+            let res = await fetchWithTimeout('https://api.spotify.com/v1/me/player/currently-playing', {
+                headers: { 'Authorization': `Bearer ${token}` }
+            }, 6000);
+
+            if (res.status === 401) {
+                const refreshed = await refreshSpotifyToken();
+                if (!refreshed || mySeq !== actionSeq) break;
+                token = localStorage.getItem('spotify_access_token');
+                res = await fetchWithTimeout('https://api.spotify.com/v1/me/player/currently-playing', {
+                    headers: { 'Authorization': `Bearer ${token}` }
+                }, 6000);
+            }
+
+            if (mySeq !== actionSeq) return;
+            if (!res.ok || res.status === 204) continue;
+
+            const data = await res.json();
+            if (mySeq !== actionSeq) return;
+            if (!data || !data.item) continue;
+
+            if (action === 'restart') {
+                if ((data.progress_ms || 0) < 5000) break;
+            } else {
+                const info = extractTrackInfo(data.item);
+                if (info && info.trackKey !== prevTrackKey) break;
+            }
+        } catch (e) {
+            // Retry on transient cellular hiccup
+        }
+    }
+
+    if (mySeq === actionSeq) {
+        isSkippingTrack = false;
+        isActionPending = false;
+        await fetchCurrentSong();
+    }
+}
+
 async function controlPlayback(action) {
+    const mySeq = ++actionSeq;
+    const prevTrackKey = getTrackKey(currentSpotifyTrackId, currentTrackTitle, currentTrackArtist);
+
     isActionPending = true;
     playbackTimeouts.forEach(clearTimeout);
     playbackTimeouts = [];
+    if (followUpPollTimeout) {
+        clearTimeout(followUpPollTimeout);
+        followUpPollTimeout = null;
+    }
 
     let method = 'PUT';
     let url = `https://api.spotify.com/v1/me/player/${action}`;
@@ -743,33 +1288,70 @@ async function controlPlayback(action) {
         localProgressMs = 0;
         lastSyncTimestamp = Date.now();
         activeTransitionLock = null;
+        wasInTransitionWindow = false;
 
-        document.getElementById('progress-fill').style.width = '0%';
-        document.getElementById('prog-current').innerText = "0:00";
         if (action !== 'restart') {
+            isSkippingTrack = true;
+            verifiedQueueState = null;
+            updateProgressUI(true);
             document.getElementById('song-title').innerText = "Changing track...";
             document.getElementById('artist-name').innerText = "Syncing with Spotify...";
+            document.getElementById('live-badge').innerText = "SYNCING";
+            document.getElementById('guitar-key').innerText = "--";
+            document.getElementById('chords-display').innerText = "--";
+            document.getElementById('notes-display').innerText = "...";
+            document.getElementById('spotify-est-key').innerText = "Spotify Est: --";
+            const upNextPanel = document.getElementById('up-next-display');
+            const warningEl = document.getElementById('vault-warning');
+            const syncBtn = document.getElementById('sync-status-btn');
+            const editBtn = document.getElementById('edit-vault-btn');
+            if (upNextPanel) upNextPanel.style.display = 'none';
+            if (warningEl) warningEl.style.display = 'none';
+            if (syncBtn) syncBtn.style.display = 'none';
+            if (editBtn) editBtn.style.display = 'none';
+        } else {
+            isSkippingTrack = false;
+            updateProgressUI(true);
+            renderDashboardFromState();
         }
     }
 
     try {
         await sendSpotifyCommand(url, method);
-        playbackTimeouts.push(setTimeout(() => {
-            isActionPending = false;
-            fetchCurrentSong();
-        }, 800));
+        if (mySeq !== actionSeq) return;
+
+        if (action === 'next' || action === 'previous' || action === 'restart') {
+            await confirmSpotifyPlaybackChange(mySeq, action, prevTrackKey);
+        } else {
+            playbackTimeouts.push(setTimeout(() => {
+                if (mySeq === actionSeq) {
+                    isSkippingTrack = false;
+                    isActionPending = false;
+                    fetchCurrentSong();
+                }
+            }, 650));
+        }
     } catch (err) {
         console.warn("Playback error:", err);
-        isActionPending = false;
+        if (mySeq === actionSeq) {
+            isSkippingTrack = false;
+            isActionPending = false;
+            fetchCurrentSong();
+        }
     }
 }
 
 async function togglePlayPause() {
+    const mySeq = ++actionSeq;
     isActionPending = true;
+    isSkippingTrack = false;
     playbackTimeouts.forEach(clearTimeout);
     playbackTimeouts = [];
 
     const action = latestData.isPlaying ? 'pause' : 'play';
+    if (latestData.isPlaying) {
+        localProgressMs = getInterpolatedProgressMs();
+    }
     latestData.isPlaying = !latestData.isPlaying;
     lastSyncTimestamp = Date.now();
 
@@ -781,16 +1363,21 @@ async function togglePlayPause() {
             playIcon.innerHTML = '<path d="M10.804 8 5 4.633v6.734L10.804 8zm.792-.696a.802.802 0 0 1 0 1.392l-6.363 3.692C4.713 12.69 4 12.345 4 11.692V4.308c0-.653.713-.998 1.233-.696l6.363 3.692z"/>';
         }
     }
+    updateProgressUI(false);
 
     try {
         await sendSpotifyCommand(`https://api.spotify.com/v1/me/player/${action}`, 'PUT');
+        if (mySeq !== actionSeq) return;
+
         playbackTimeouts.push(setTimeout(() => {
-            isActionPending = false;
-            fetchCurrentSong();
-        }, 600));
+            if (mySeq === actionSeq) {
+                isActionPending = false;
+                fetchCurrentSong();
+            }
+        }, 650));
     } catch (err) {
         console.warn("Playback toggle error:", err);
-        isActionPending = false;
+        if (mySeq === actionSeq) isActionPending = false;
     }
 }
 
@@ -1147,8 +1734,28 @@ function changePage(direction) {
 }
 
 // ==========================================
-// 9. INITIALIZATION (BOOT)
+// 9. INITIALIZATION (BOOT) & WAKE-UP RECOVERY
 // ==========================================
+function handleAppWakeOrFocus() {
+    if (!latestData.isLoggedIn || isActionPending) return;
+    if (document.visibilityState && document.visibilityState !== 'visible') return;
+
+    // Re-align the 10s heartbeat on wake and immediately re-sync (300ms dedups paired focus/visibility events)
+    startHeartbeat();
+    if (Date.now() - lastSongFetchAt > 300) {
+        fetchCurrentSong();
+    }
+}
+
+document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') {
+        handleAppWakeOrFocus();
+    }
+});
+window.addEventListener('focus', handleAppWakeOrFocus);
+window.addEventListener('pageshow', handleAppWakeOrFocus);
+window.addEventListener('online', handleAppWakeOrFocus);
+
 async function bootApp() {
     setAuthViewState(true);
     await fetchCurrentSong();
@@ -1178,7 +1785,11 @@ document.addEventListener('DOMContentLoaded', async () => {
 
     await vaultSyncPromise;
     if (latestData.isLoggedIn) {
-        await fetchCurrentSong();
+        if (currentTrackTitle) {
+            renderDashboardFromState();
+        } else {
+            await fetchCurrentSong();
+        }
     }
 });
 
