@@ -48,6 +48,7 @@ let lastSyncTimestamp = Date.now();
 let lastProgressTrackKey = "";
 let lastProgressPercent = 0;
 let wasInTransitionWindow = false;
+let pendingSkipPreview = null;
 
 const DEFAULT_ART_SVG = "data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' viewBox='0 0 100 100'><rect width='100' height='100' fill='%231e222d'/><text x='50%' y='50%' dominant-baseline='middle' text-anchor='middle' fill='%238e99b0' font-size='10'>No Artwork</text></svg>";
 
@@ -693,6 +694,7 @@ function renderPausedIdleState() {
 function renderDashboardFromState() {
     if (!latestData || !latestData.isLoggedIn || isSkippingTrack) return;
     if (!currentTrackTitle && !activeTransitionLock) return;
+    pendingSkipPreview = null;
 
     const currentTrackKey = getTrackKey(currentSpotifyTrackId, currentTrackTitle, currentTrackArtist);
     const trackArtists = Array.isArray(latestData.artistsRaw) ? latestData.artistsRaw : [];
@@ -1262,9 +1264,47 @@ async function confirmSpotifyPlaybackChange(mySeq, action, prevTrackKey) {
     }
 }
 
+function buildNextTrackPreview() {
+    const lockHasNext = Boolean(
+        activeTransitionLock &&
+        activeTransitionLock.nextTrackStr &&
+        activeTransitionLock.nextTrackStr !== "End of Queue"
+    );
+    const stateHasNext = Boolean(
+        latestData &&
+        latestData.nextTrack &&
+        latestData.nextTrack !== "End of Queue"
+    );
+
+    if (!lockHasNext && !stateHasNext) return null;
+
+    const nextSpotifyId = lockHasNext ? activeTransitionLock.nextSpotifyId : latestData.nextSpotifyId;
+    const nextTrackStr = lockHasNext ? activeTransitionLock.nextTrackStr : latestData.nextTrack;
+    const nextArtistStr = lockHasNext ? activeTransitionLock.nextArtistStr : latestData.nextArtist;
+    const rawArtists = lockHasNext ? activeTransitionLock.nextArtistsRaw : latestData.nextArtistsRaw;
+    const nextArtistsRaw = (Array.isArray(rawArtists) && rawArtists.length > 0)
+        ? rawArtists
+        : (nextArtistStr ? [{ name: nextArtistStr }] : []);
+    const nextAlbumArt = lockHasNext ? activeTransitionLock.nextAlbumArt : latestData.nextAlbumArt;
+
+    const previewMatch = (lockHasNext && activeTransitionLock.nextMatch)
+        ? activeTransitionLock.nextMatch
+        : matchLocal(nextSpotifyId, nextTrackStr, nextArtistsRaw);
+
+    return {
+        key: (previewMatch && previewMatch.user_key) ? previewMatch.user_key : "--",
+        spotifyCamelot: (previewMatch && previewMatch.spotify_camelot) ? previewMatch.spotify_camelot : "--",
+        chords: (previewMatch && previewMatch.chords) ? previewMatch.chords : "--",
+        notes: (previewMatch && previewMatch.notes) ? previewMatch.notes : "--",
+        art: nextAlbumArt || (latestData && latestData.albumArt) || DEFAULT_ART_SVG
+    };
+}
+
 async function controlPlayback(action) {
     const mySeq = ++actionSeq;
     const prevTrackKey = getTrackKey(currentSpotifyTrackId, currentTrackTitle, currentTrackArtist);
+    const skipPreview = action === 'next' ? (buildNextTrackPreview() || pendingSkipPreview) : null;
+    pendingSkipPreview = skipPreview;
 
     isActionPending = true;
     playbackTimeouts.forEach(clearTimeout);
@@ -1297,10 +1337,13 @@ async function controlPlayback(action) {
             document.getElementById('song-title').innerText = "Changing track...";
             document.getElementById('artist-name').innerText = "Syncing with Spotify...";
             document.getElementById('live-badge').innerText = "SYNCING";
-            document.getElementById('guitar-key').innerText = "--";
-            document.getElementById('chords-display').innerText = "--";
-            document.getElementById('notes-display').innerText = "...";
-            document.getElementById('spotify-est-key').innerText = "Spotify Est: --";
+            document.getElementById('guitar-key').innerText = skipPreview ? skipPreview.key : "--";
+            document.getElementById('chords-display').innerText = skipPreview ? skipPreview.chords : "--";
+            document.getElementById('notes-display').innerText = skipPreview ? skipPreview.notes : "...";
+            document.getElementById('spotify-est-key').innerText = `Spotify Est: ${skipPreview ? skipPreview.spotifyCamelot : '--'}`;
+            if (skipPreview && skipPreview.art) {
+                document.getElementById('track-art').src = skipPreview.art;
+            }
             const upNextPanel = document.getElementById('up-next-display');
             const warningEl = document.getElementById('vault-warning');
             const syncBtn = document.getElementById('sync-status-btn');
