@@ -1394,6 +1394,10 @@ function openStandaloneEditModal(vaultId, prefillFromSpotify = false, inheritedM
         }
         : null;
 
+    if (document.activeElement && typeof document.activeElement.blur === 'function') {
+        document.activeElement.blur();
+    }
+
     document.getElementById('modal-title').innerText = vaultId ? "Edit Vault Entry" : "Add New Song";
     document.getElementById('edit-modal').style.display = 'flex';
 
@@ -1414,7 +1418,6 @@ function openStandaloneEditModal(vaultId, prefillFromSpotify = false, inheritedM
         document.getElementById('edit-spotify-camelot').value = inheritedMatch ? (inheritedMatch.spotify_camelot || "") : "";
         document.getElementById('edit-chords').value = inheritedMatch ? (inheritedMatch.chords || "") : "";
         document.getElementById('edit-notes').value = inheritedMatch ? (inheritedMatch.notes || "") : "";
-        setTimeout(() => document.getElementById('edit-key')?.focus(), 0);
     } else {
         document.getElementById('edit-title').value = "";
         document.getElementById('edit-artist').value = "";
@@ -1422,7 +1425,6 @@ function openStandaloneEditModal(vaultId, prefillFromSpotify = false, inheritedM
         document.getElementById('edit-spotify-camelot').value = "";
         document.getElementById('edit-chords').value = "";
         document.getElementById('edit-notes').value = "";
-        setTimeout(() => document.getElementById('edit-title')?.focus(), 0);
     }
 }
 
@@ -1888,6 +1890,10 @@ function closeKeyWheelModal() {
 function openKeyWheelModal(inputId, mode) {
     activeKeyInputId = inputId;
     activeKeyMode = mode;
+
+    if (document.activeElement && typeof document.activeElement.blur === 'function') {
+        document.activeElement.blur();
+    }
 
     let modal = document.getElementById('key-wheel-modal');
     if (!modal) {

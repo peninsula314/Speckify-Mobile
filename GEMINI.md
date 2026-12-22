@@ -21,15 +21,15 @@ For full project history, live festival A/V rig context, and the 24-column `harm
    - Serve app-shell assets **Network-First with Offline Cache Fallback** so Cloudflare Pages updates take effect immediately online while booting offline with zero signal.
    - **Never** cache live `spotify.com` or `supabase.co` API calls or external album art images. Bump `CACHE_NAME` when adding/renaming shell files.
 6. **Instant `localStorage` Boot & Offline Vault Access:** Always call `loadVaultFromStorage()` synchronously on `DOMContentLoaded` before awaiting `loadFullVault()`, and always keep `#explorer-view` visible even when logged out of Spotify.
-7. **Mobile Touch UX Safeguards:** Keep `font-size: 16px` on `.vault-search-input` and `.modal-input` (prevents mobile browser auto-zoom on focus), preserve `#sync-modal` confirmation for `LINK ID` / `UPDATE TEXT` fat-finger protection, and keep viewport scaling on `#key-wheel-container`.
+7. **Mobile Touch UX Safeguards:** Keep `font-size: 16px` on `.vault-search-input` and `.modal-input` (prevents mobile browser auto-zoom on focus), **never** auto-focus inputs when opening `#edit-modal` (keeps the mobile virtual keyboard closed so the Interactive Key Wheel is unobstructed), preserve `#sync-modal` confirmation for `LINK ID` / `UPDATE TEXT` fat-finger protection, and keep viewport scaling on `#key-wheel-container`.
 
 ---
 
 ## 2. Locked-In Feature Parity with Desktop (`v1.1.1`)
 
 - **Two Distinct "Add New" Flows (Do Not Conflate):**
-  - **Top Dashboard `ADD NEW` (`#sync-status-btn` → `openStandaloneEditModal(null, true)`):** Immediately opens `#edit-modal` pre-filled with the *currently playing Spotify track's* `title` and `artist`, focuses `#edit-key`, and locks `pendingSpotifyMeta` (`spotifyId`, `album`, `spotifyUrl`) so harmonic info is entered and saved directly in one step. (`ADD NEW VERSION` passes `match` as `inheritedMatch`.)
-  - **Vault Explorer `+ Add New` (`openStandaloneEditModal(null)`):** Immediately opens a **100% blank modal** (`pendingSpotifyMeta = null`, focused in `#edit-title`) for manual song entry with **`spotify_id: null`**—never prefill from Spotify and never attach `currentSpotifyTrackId`.
+  - **Top Dashboard `ADD NEW` (`#sync-status-btn` → `openStandaloneEditModal(null, true)`):** Immediately opens `#edit-modal` pre-filled with the *currently playing Spotify track's* `title` and `artist` (without auto-opening the mobile keyboard) and locks `pendingSpotifyMeta` (`spotifyId`, `album`, `spotifyUrl`) so harmonic info can be selected via the Key Wheel and saved directly in one step. (`ADD NEW VERSION` passes `match` as `inheritedMatch`.)
+  - **Vault Explorer `+ Add New` (`openStandaloneEditModal(null)`):** Immediately opens a **100% blank modal** (`pendingSpotifyMeta = null`, without auto-opening the mobile keyboard) for manual song entry with **`spotify_id: null`**—never prefill from Spotify and never attach `currentSpotifyTrackId`.
 - **Vault Explorer Multi-Artist Filter (`populateExplorerFilters` & `runLocalSearch`):**
   - Uses the exact same two-pass collaboration splitter (`PROTECTED_COMMA_ARTISTS`, `,`/`;`/`feat.`/`ft.`/`with`, and vault-aware `&`/`and`) and case/apostrophe canonical deduplicator (`CloZee`/`Clozee`, `Maddy O'Neal`/`Maddy O'neal`) as Desktop.
 
